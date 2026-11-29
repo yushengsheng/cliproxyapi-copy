@@ -14,8 +14,8 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from .client import configuration_directory
-from .config import (FILES, MAX_LOCAL_BYTES, _backup_states, _commit, _snapshot,
-                     read_bytes, render_config, restore_backup, validate_connection)
+from .config import (CODEX_FILES, MAX_LOCAL_BYTES, _backup_states, _commit, _snapshot,
+                     read_bytes, render_codex_import, restore_backup, validate_connection)
 from .crypto import ConfigError, decode_document
 from .model_support import ImportPlan, plan_import, plan_summary
 
@@ -31,7 +31,7 @@ class Agent:
 
 
 AGENTS = {
-    "codex": Agent("GPT / Codex", FILES, "responses"),
+    "codex": Agent("GPT / Codex", CODEX_FILES, "responses"),
     "claude": Agent("Claude 桌面版 · Chat + Code", (CLAUDE_PROFILE, "configLibrary/_meta.json", "claude_desktop_config.json"), "messages"),
     "pi": Agent("pi", ("models.json", "settings.json", "auth.json"), "responses"),
     "hermes": Agent("Hermes", ("config.yaml",), "chat"),
@@ -163,8 +163,7 @@ def render_agent(agent: str, before: dict, payload: dict, directory: Path) -> di
     original = lambda name: before.get(name, {}).get("data") if before.get(name) else None
     try:
         if agent == "codex":
-            return {FILES[0]: render_config(original(FILES[0]), payload, directory),
-                    FILES[1]: key.encode("utf-8"), FILES[2]: _encode(payload["catalog"])}
+            return render_codex_import(before, payload, directory)
         if agent == "siyuan":
             document = _json(original("conf/conf.json"))
             ai = _section(document, "ai")

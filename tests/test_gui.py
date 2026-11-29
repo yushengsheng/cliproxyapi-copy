@@ -124,6 +124,90 @@ class DesktopFlowTests(unittest.TestCase):
         self.assertLessEqual(self.app.winfo_reqheight(), self.app.minsize()[1])
         self.assertLessEqual(self.app.winfo_reqwidth(), self.app.minsize()[0])
 
+class CodexLoginFlowTests(unittest.TestCase):
+    setUp = DesktopFlowTests.setUp
+    tearDown = DesktopFlowTests.tearDown
+    complete = DesktopFlowTests.complete
+
+    def prepare(self):
+        from cliproxy_config.agents import apply_agent
+        directory = self.root / 'login-client'
+        payload = make_connection(self.gateway.base_url, 'fixture-key', list(self.gateway.models), 'claude-second')
+        apply_agent('codex', directory, payload, backup=False)
+        self.app.directory.set(str(directory))
+        return directory
+
+    def test_both_buttons_switch_without_fetching_or_selecting_models(self):
+        import tomllib
+        from cliproxy_config.config import FILES, PROVIDER, atomic_write
+        directory = self.prepare()
+        atomic_write(directory / 'auth.json', b'{"tokens":"keep-oauth"}')
+        self.assertIsNone(self.app.gateway)
+        self.app.backup_enabled.set(False)
+        with mock.patch.object(self.app, '_payload', side_effect=AssertionError('no model request')), \
+             mock.patch.object(self.app, '_password', side_effect=AssertionError('no encryption')), \
+             mock.patch('cliproxy_config.gui.filedialog.asksaveasfilename', side_effect=AssertionError('no backup')):
+            for mode, provider in (('oauth', 'openai'), ('cliproxyapi', PROVIDER)):
+                self.app._switch_login(mode)
+                self.complete()
+                document = tomllib.loads((directory / FILES[0]).read_text(encoding='utf-8'))
+                self.assertEqual(document['model_provider'], provider)
+                self.assertIn('新建会话', self.app.status.get())
+        self.assertEqual((directory / 'auth.json').read_bytes(), b'{"tokens":"keep-oauth"}')
+        self.error.assert_not_called()
+
+    def test_cancelled_password_or_backup_location_keeps_current_mode(self):
+        from cliproxy_config.config import _snapshot
+        directory = self.prepare()
+        before = _snapshot(directory)
+        with mock.patch.object(self.app, '_password', return_value=None), \
+             mock.patch.object(self.app, '_backup_location', side_effect=AssertionError('password cancelled')):
+            self.app._switch_login('oauth')
+        self.assertEqual(_snapshot(directory), before)
+        self.app.backup_encrypted.set(False)
+        with mock.patch.object(self.app, '_backup_location', return_value=None):
+            self.app._switch_login('oauth')
+        self.assertEqual(_snapshot(directory), before)
+        self.assertFalse(self.app.busy)
+
+    def test_encrypted_switch_backup_can_restore_the_proxy(self):
+        from cliproxy_config.config import _snapshot, restore_backup
+        directory = self.prepare()
+        before = _snapshot(directory)
+        self.app.password.set(PASSWORD)
+        self.app.confirm.set(PASSWORD)
+        destination = self.root / 'login-before.cproxybackup'
+        with mock.patch('cliproxy_config.gui.filedialog.asksaveasfilename', return_value=str(destination)):
+            self.app._switch_login('oauth')
+            self.complete()
+        self.assertIn(str(destination), self.app.status.get())
+        self.assertNotEqual(_snapshot(directory), before)
+        restore_backup(directory, destination.read_bytes(), PASSWORD)
+        self.assertEqual(_snapshot(directory), before)
+        self.error.assert_not_called()
+
+    def test_unavailable_proxy_is_rejected_before_password_or_save_dialog(self):
+        self.app.directory.set(str(self.root / 'not-imported'))
+        with mock.patch.object(self.app, '_password', side_effect=AssertionError('validate first')), \
+             mock.patch.object(self.app, '_backup_location', side_effect=AssertionError('validate first')):
+            self.app._switch_login('cliproxyapi')
+        self.assertIn('先一键导入', self.app.status.get())
+        self.assertFalse(self.app.busy)
+        self.assertFalse((self.root / 'not-imported').exists())
+
+    def test_controls_are_only_shown_for_codex_and_fit_minimum_width(self):
+        self.app.update_idletasks()
+        self.assertEqual(self.app.login_controls.winfo_manager(), 'pack')
+        self.assertLessEqual(self.app.winfo_reqwidth(), self.app.minsize()[0])
+        self.assertLessEqual(self.app.winfo_reqheight(), self.app.minsize()[1])
+        for agent in AGENTS:
+            self.app.agent.set(AGENTS[agent].label)
+            self.app.update_idletasks()
+            self.assertEqual(self.app.login_controls.winfo_manager(), 'pack' if agent == 'codex' else '')
+        self.app._switch_login('oauth')
+        self.assertIn('仅支持 GPT / Codex', self.app.status.get())
+
+
 class UnifiedDesktopFlowTests(unittest.TestCase):
     setUp = DesktopFlowTests.setUp
     tearDown = DesktopFlowTests.tearDown

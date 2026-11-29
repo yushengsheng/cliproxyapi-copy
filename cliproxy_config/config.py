@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 import datetime as dt
 import json
 import ntpath
@@ -23,10 +24,13 @@ from .crypto import ConfigError, decode_document, encode_document, encrypt
 
 PROVIDER = "linux-manager-cliproxyapi"
 FILES = ("config.toml", "linux-manager-cliproxyapi.key", "linux-manager-cliproxyapi-models.json")
+LOGIN_STATE_FILE = "cliproxyapi-login-state.json"
+CODEX_FILES = (*FILES, LOGIN_STATE_FILE)
 MAX_LOCAL_BYTES = 4 * 1024 * 1024
 MODEL_SETTINGS = {"model_reasoning_effort", "model_reasoning_summary", "model_verbosity",
                   "model_context_window", "model_auto_compact_token_limit"}
 PROVIDER_SETTINGS = {"request_max_retries", "stream_max_retries", "stream_idle_timeout_ms", "supports_websockets"}
+LOGIN_SETTINGS = MODEL_SETTINGS | {"model", "model_provider", "model_catalog_json"}
 
 
 def safe_path(path: Path) -> None:
@@ -235,7 +239,163 @@ def render_config(original: bytes | None, payload: dict, directory: Path, platfo
         raise ConfigError("目标配置格式错误，未覆盖任何文件。") from None
 
 
-def _snapshot(directory: Path, files=FILES) -> dict:
+def _login_document(content: bytes | None):
+    try:
+        document = tomlkit.parse((content or b"").decode("utf-8"))
+        for key in ("model_providers", "models", "profiles"):
+            if key in document and not isinstance(document[key], dict):
+                raise ValueError()
+        if "profile" in document and not isinstance(document["profile"], str):
+            raise ValueError()
+        if "new_thread" in document.get("models", {}) and not isinstance(document["models"]["new_thread"], dict):
+            raise ValueError()
+        return document
+    except (ValueError, TypeError, UnicodeError, tomlkit.exceptions.ParseError):
+        raise ConfigError("Codex 配置格式错误，请先修复 config.toml，未切换登录方式。") from None
+
+
+def _login_state(content: bytes | None) -> dict:
+    try:
+        state = json.loads(content) if content is not None else {"version": 1}
+        if (not isinstance(state, dict) or type(state.get("version")) is not int or state["version"] != 1
+                or set(state) - {"version", "oauth", "cliproxyapi"}):
+            raise ValueError()
+        for mode in ("oauth", "cliproxyapi"):
+            if mode not in state:
+                continue
+            route = state[mode]
+            if not isinstance(route, dict) or set(route) - (LOGIN_SETTINGS | {"new_thread"}):
+                raise ValueError()
+            for key, value in route.items():
+                if key in MODEL_SETTINGS:
+                    _settings({key: value}, MODEL_SETTINGS)
+                elif key == "new_thread":
+                    if not isinstance(value, dict) or set(value) - {"model", "reasoning_effort"}:
+                        raise ValueError()
+                    for item in value.values():
+                        _text(item, "新会话模型设置")
+                else:
+                    _text(value, "登录方式配置", 8192)
+            expected = PROVIDER if mode == "cliproxyapi" else "openai"
+            if route.get("model_provider", "openai") != expected:
+                raise ValueError()
+        return state
+    except (ValueError, TypeError, UnicodeError, ConfigError):
+        raise ConfigError("Codex 登录切换记录损坏，未覆盖任何配置。请先恢复有效备份。") from None
+
+
+def _remember_login(document, state: dict) -> None:
+    # Resolve a selected legacy profile's routing fields without changing its table.
+    effective = document.unwrap()
+    profile = effective.get("profiles", {}).get(effective.get("profile"))
+    if isinstance(profile, dict):
+        effective.update({key: deepcopy(value) for key, value in profile.items()
+                          if key in LOGIN_SETTINGS})
+    provider = effective.get("model_provider", "openai")
+    mode = "cliproxyapi" if provider == PROVIDER else "oauth" if provider == "openai" else None
+    if mode is not None:
+        route = {key: deepcopy(effective[key]) for key in sorted(LOGIN_SETTINGS) if key in effective}
+        new_thread = effective.get("models", {}).get("new_thread", {})
+        route["new_thread"] = {key: deepcopy(new_thread[key]) for key in ("model", "reasoning_effort") if key in new_thread}
+        state[mode] = route
+
+
+def _encode_login_state(state: dict) -> bytes:
+    content = (json.dumps(state, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    _login_state(content)
+    if len(content) > MAX_LOCAL_BYTES:
+        raise ConfigError("Codex 登录切换记录过大。")
+    return content
+
+
+def render_codex_import(before: dict, payload: dict, directory: Path) -> dict[str, bytes]:
+    original = before.get(FILES[0])
+    saved = before.get(LOGIN_STATE_FILE)
+    state = _login_state(saved["data"] if saved else None)
+    # Keep the existing import recovery behavior for an unusable TOML document.
+    try:
+        remembered = deepcopy(state)
+        _remember_login(_login_document(original["data"] if original else None), remembered)
+        _encode_login_state(remembered)
+        state = remembered
+    except ConfigError:
+        pass
+    output = render_config(original["data"] if original else None, payload, directory)
+    document = _login_document(output)
+    if saved:
+        document.pop("forced_login_method", None)
+    _remember_login(document, state)
+    return {FILES[0]: tomlkit.dumps(document).encode("utf-8"),
+            FILES[1]: payload["api_key"].encode("utf-8"),
+            FILES[2]: (json.dumps(payload["catalog"], ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            LOGIN_STATE_FILE: _encode_login_state(state)}
+
+
+def _login_states(before: dict, mode: str, directory: Path) -> dict:
+    if mode not in ("oauth", "cliproxyapi"):
+        raise ConfigError("不支持的 Codex 登录方式。")
+    original, saved = before[FILES[0]], before[LOGIN_STATE_FILE]
+    document = _login_document(original["data"] if original else None)
+    state = _login_state(saved["data"] if saved else None)
+    _remember_login(document, state)
+    _encode_login_state(state)
+    if mode == "cliproxyapi":
+        if (mode not in state or not before[FILES[1]] or not before[FILES[2]]
+                or not isinstance(document.get("model_providers", {}).get(PROVIDER), dict)):
+            raise ConfigError("没有可用的 CLIProxyAPI 配置，请先一键导入一次模型。")
+        # Validate our retained catalog before selecting it again.
+        try:
+            catalog = json.loads(before[FILES[2]]["data"])
+            provider = document["model_providers"][PROVIDER].unwrap()
+            route = state[mode]
+            validate_connection({"kind": "connection", "version": 1, "base_url": provider.get("base_url"),
+                "api_key": before[FILES[1]]["data"].decode("utf-8"), "catalog": catalog,
+                "model": route.get("model"), "model_settings": {key: route[key] for key in MODEL_SETTINGS if key in route},
+                "provider_settings": {key: provider[key] for key in PROVIDER_SETTINGS if key in provider}})
+            if provider.get("wire_api") != "responses" or provider.get("auth") != credential_auth(directory):
+                raise ValueError()
+        except (ValueError, TypeError, UnicodeError, ConfigError):
+            raise ConfigError("CLIProxyAPI 配置、密钥或模型目录不可用，请重新导入模型。") from None
+    route = state.get(mode, {})
+    for key in sorted(LOGIN_SETTINGS | {"profile", "forced_login_method"}):
+        document.pop(key, None)
+    document.update({key: value for key, value in route.items() if key != "new_thread"})
+    document["model_provider"] = "openai" if mode == "oauth" else PROVIDER
+    if mode == "oauth":
+        document["forced_login_method"] = "chatgpt"
+    else:
+        document["model_catalog_json"] = str(directory / FILES[2])
+    models = document.get("models", {})
+    new_thread = models.get("new_thread", {})
+    for key in ("model", "reasoning_effort"):
+        new_thread.pop(key, None)
+    if route.get("new_thread"):
+        if "models" not in document:
+            document["models"] = tomlkit.table()
+        if "new_thread" not in document["models"]:
+            document["models"]["new_thread"] = tomlkit.table()
+        document["models"]["new_thread"].update(route["new_thread"])
+    desired = dict(before)
+    for name, data in ((FILES[0], tomlkit.dumps(document).encode("utf-8")),
+                       (LOGIN_STATE_FILE, _encode_login_state(state))):
+        desired[name] = before[name] if before[name] and before[name]["data"] == data else {"data": data, "mode": 0o600}
+    return desired
+
+
+def switch_codex_login(directory: Path, mode: str, password: str | None = None,
+                       *, backup=True, backup_path: Path | None = None) -> Path | None:
+    directory = directory.expanduser().absolute()
+    before = _snapshot(directory, CODEX_FILES)
+    desired = _login_states(before, mode, directory)
+    return _commit(directory, before, desired, password, CODEX_FILES, backup=backup, backup_path=backup_path)
+
+
+def validate_codex_login(directory: Path, mode: str) -> None:
+    directory = directory.expanduser().absolute()
+    _login_states(_snapshot(directory, CODEX_FILES), mode, directory)
+
+
+def _snapshot(directory: Path, files=CODEX_FILES) -> dict:
     safe_path(directory)
     result = {}
     for name in files:
@@ -260,7 +420,11 @@ def _snapshot_payload(states: dict) -> dict:
         for name, row in states.items()}}
 
 
-def _backup_states(payload: dict, files=FILES) -> dict:
+def _backup_states(payload: dict, files=CODEX_FILES) -> dict:
+    # v0.2.x backups predate the optional login-mode record.
+    if (files == CODEX_FILES and isinstance(payload.get("files"), dict)
+            and set(payload["files"]) == set(FILES)):
+        payload = dict(payload, files={**payload["files"], LOGIN_STATE_FILE: None})
     if (set(payload) != {"kind", "version", "files"} or payload.get("kind") != "backup"
             or type(payload.get("version")) is not int or payload["version"] != 1
             or not isinstance(payload.get("files"), dict) or set(payload["files"]) != set(files)):
@@ -293,12 +457,14 @@ def _backup_states(payload: dict, files=FILES) -> dict:
             # Restores are local snapshots, never a route for importing another machine's paths.
             if config is not None and not isinstance(config, dict):
                 raise ValueError()
+        if LOGIN_STATE_FILE in states and states[LOGIN_STATE_FILE]:
+            _login_state(states[LOGIN_STATE_FILE]["data"])
     except (ValueError, TypeError, UnicodeError, YAMLError):
         raise ConfigError("恢复备份内容损坏。") from None
     return states
 
 
-def _commit(directory: Path, before: dict, desired: dict, password: str | None, files=FILES,
+def _commit(directory: Path, before: dict, desired: dict, password: str | None, files=CODEX_FILES,
             agent="codex", *, backup=True, backup_path: Path | None = None) -> Path | None:
     # Bind a restore to its original folder; portable connections are handled separately.
     if backup:

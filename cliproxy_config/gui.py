@@ -17,7 +17,7 @@ from tkinterdnd2 import DND_FILES, DND_TEXT, TkinterDnD
 from . import VERSION
 from .agents import AGENTS, PI_PROVIDER, apply_agent, default_directory, prepare_import, preview_agent, restore_agent
 from .config import (FILES, atomic_write, effective_model_settings, needs_codex_recovery,
-                     read_bytes, validate_connection)
+                     read_bytes, switch_codex_login, validate_codex_login, validate_connection)
 from .crypto import (ConfigError, MAX_FILE_BYTES, decode_document, encode_document, is_encrypted)
 from .browser import BROWSERS, BrowserUnavailable
 from .gateway import Gateway, fetch_models, make_connection, management_url, read_browser, test_model
@@ -86,6 +86,7 @@ class App(TkinterDnD.Tk):
         self.search.trace_add("write", lambda *_: self._render_models())
         self.model.trace_add("write", lambda *_: self._clear_preview())
         self.directory.trace_add("write", lambda *_: self._clear_preview())
+        self.agent.trace_add("write", lambda *_: self._sync_login_controls())
 
     def _button(self, parent, text, command, primary=False):
         widget = ttk.Button(parent, text=text, command=command, style="Primary.TButton" if primary else "TButton")
@@ -249,6 +250,10 @@ class App(TkinterDnD.Tk):
         ttk.Label(row, text="配置目录", style="Card.TLabel").pack(side="left", padx=(0, 10))
         self._entry(row, self.directory).pack(side="left", fill="x", expand=True)
         self._button(row, "更改", self._choose_directory).pack(side="left", padx=(8, 0))
+        self.login_controls = ttk.Frame(row, style="Card.TFrame")
+        self.login_controls.pack(side="left", padx=(8, 0))
+        self._button(self.login_controls, "使用 OAuth 登录", lambda: self._switch_login("oauth")).pack(side="left")
+        self._button(self.login_controls, "使用 CLIProxyAPI", lambda: self._switch_login("cliproxyapi")).pack(side="left", padx=(6, 0))
         row = ttk.Frame(body, style="Card.TFrame")
         row.pack(fill="x", pady=(10, 0))
         self._check(row, "备份旧配置", self.backup_enabled).pack(side="left")
@@ -475,6 +480,12 @@ class App(TkinterDnD.Tk):
             self._error(str(error))
         self._clear_preview()
 
+    def _sync_login_controls(self):
+        if self._agent_id() == "codex":
+            self.login_controls.pack(side="left", padx=(8, 0))
+        else:
+            self.login_controls.pack_forget()
+
     def _choose_directory(self):
         current = Path(self.directory.get().strip()).expanduser()
         value = filedialog.askdirectory(parent=self, initialdir=str(current if current.is_dir() else Path.home()))
@@ -670,6 +681,37 @@ class App(TkinterDnD.Tk):
                   done, f"正在导入 {len(plan.accepted)} 个兼容模型，跳过 {len(plan.skipped)} 个…",
                   failed=lambda error: self._show_import_result(agent, plan, error=error,
                                                                 recovered=self.last_codex_recovery))
+
+    def _switch_login(self, mode):
+        if self.busy:
+            return
+        try:
+            if self._agent_id() != "codex":
+                raise ConfigError("登录方式切换目前仅支持 GPT / Codex。")
+            target = self._target()
+            validate_codex_login(target, mode)
+            backup = self.backup_enabled.get()
+            password = self._password("设置备份密码") if backup and self.backup_encrypted.get() else None
+            if backup and self.backup_encrypted.get() and password is None:
+                return
+            location = self._backup_location("codex") if backup else None
+            if backup and location is None:
+                return
+        except (ConfigError, OSError) as error:
+            self._error(str(error) if isinstance(error, ConfigError) else "无法读取 Codex 配置，请检查目录权限。")
+            return
+        label = "OAuth 官方登录" if mode == "oauth" else "CLIProxyAPI"
+        def done(path):
+            self._clear_preview()
+            summary = "已切换为" + label + "配置。请重开 GPT / Codex 并新建会话。"
+            if mode == "oauth":
+                summary += "未登录或登录失效时，请在客户端完成官方登录。"
+            summary += "\n备份：" + str(path) if path else "\n本次未备份旧配置。"
+            if not self._save_preferences():
+                summary += "\n保存路径偏好失败，下次可能无法记住。"
+            self.status.set(summary)
+        self._run(lambda: switch_codex_login(target, mode, password, backup=backup, backup_path=location),
+                  done, "正在切换为" + label + "配置…")
 
     def _restore(self):
         if self.busy:
