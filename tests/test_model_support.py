@@ -3,6 +3,7 @@ import unittest
 
 from cliproxy_config.agents import AGENTS, prepare_import
 from cliproxy_config.crypto import decode_document, encode_document
+from cliproxy_config.crypto import ConfigError
 from cliproxy_config.gateway import make_connection
 from model_fixtures import model_row
 
@@ -13,6 +14,31 @@ def connection(rows, default=None):
 
 
 class ModelSupportTests(unittest.TestCase):
+    def test_cross_vendor_desktop_routes_preserve_real_models_and_default(self):
+        rows = [model_row('gpt-fixture'), model_row('gemini-fixture')]
+        for row in rows:
+            row['claude_model_id'] = 'claude-fable-5-dd-' + row['id'][::-1]
+        original = connection(rows, rows[1]['id'])
+        for password in (None, 'fixture-password'):
+            portable = decode_document(encode_document(original, password).encode(), password)
+            plan = prepare_import('claude', portable)
+            self.assertEqual(plan.accepted, ('gpt-fixture', 'gemini-fixture'))
+            self.assertEqual(plan.default_model, 'gemini-fixture')
+            self.assertFalse(plan.default_changed)
+            self.assertEqual(plan.payload, original)
+            self.assertEqual(prepare_import('codex', portable).accepted, plan.accepted)
+
+    def test_cross_vendor_without_route_explains_how_to_refresh_old_nodes(self):
+        plan = prepare_import('claude', connection([model_row('gpt-fixture')]))
+        self.assertIsNone(plan.payload)
+        self.assertIn('重新获取模型', plan.skipped[0].reason)
+
+    def test_mismatched_route_cannot_replace_the_selected_model(self):
+        row = model_row('gpt-fixture')
+        row['claude_model_id'] = 'claude-fable-5-dd-' + 'other-model'[::-1]
+        with self.assertRaisesRegex(ConfigError, '不匹配'):
+            connection([row])
+
     def test_each_target_filters_mixed_selection_and_keeps_vision_chat(self):
         rows = [model_row('gpt-image-test'), model_row('text-embedding-fixture'),
                 model_row('gpt-vision', input_modalities=['text', 'image']), model_row('claude-vision')]
@@ -126,6 +152,45 @@ class ModelSupportTests(unittest.TestCase):
         self.assertFalse(plan.default_changed)
         self.assertEqual(plan.accepted, tuple(row['id'] for row in rows[:199] + rows[-1:]))
         self.assertTrue(all('200' in row.reason for row in plan.skipped))
+
+    def test_filtered_plan_preserves_catalog_extensions_without_aliasing_input(self):
+        payload = connection([model_row('gpt-image-test'), model_row('claude-first'),
+                              model_row('claude-second')], 'claude-second')
+        payload['catalog']['extension'] = {'labels': ['fixture'], 'nested': {'enabled': True}}
+        payload['catalog']['models'][1]['extension'] = {'labels': ['first']}
+        before = deepcopy(payload)
+        plan = prepare_import('claude', payload)
+        expected = deepcopy(before)
+        expected['catalog']['models'] = expected['catalog']['models'][1:]
+        self.assertEqual(plan.payload, expected)
+        self.assertEqual(list(plan.payload['catalog']), list(payload['catalog']))
+        self.assertEqual(plan.accepted, ('claude-first', 'claude-second'))
+        plan.payload['catalog']['extension']['labels'].append('output-only')
+        plan.payload['catalog']['models'][0]['extension']['labels'].append('output-only')
+        self.assertEqual(payload, before)
+        payload['catalog']['extension']['nested']['enabled'] = False
+        payload['catalog']['models'][2]['input_modalities'].append('image')
+        self.assertTrue(plan.payload['catalog']['extension']['nested']['enabled'])
+        self.assertEqual(plan.payload['catalog']['models'][1]['input_modalities'], ['text'])
+
+    def test_invalid_input_is_rejected_even_if_its_model_would_be_skipped(self):
+        original = connection([model_row('gpt-image-test'), model_row('claude-first')])
+        for modify in (lambda p: p['catalog']['models'][0].update(context_window='invalid'),
+                       lambda p: p['provider_settings'].update(unknown_setting=True),
+                       lambda p: p.update(model='missing')):
+            payload = deepcopy(original)
+            modify(payload)
+            with self.assertRaises(ConfigError):
+                prepare_import('claude', payload)
+
+    def test_deeply_nested_catalog_extensions_keep_a_safe_error(self):
+        payload = connection([model_row('claude-first')])
+        nested = []
+        for _ in range(600):
+            nested = [nested]
+        payload['catalog']['extension'] = nested
+        with self.assertRaisesRegex(ConfigError, '模型目录.*(?:嵌套过深|格式不正确)'):
+            prepare_import('claude', payload)
 
 
 if __name__ == '__main__':

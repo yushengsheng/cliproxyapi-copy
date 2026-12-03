@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import argparse
-from copy import deepcopy
+from contextlib import nullcontext
 import json
 import datetime as dt
 from pathlib import Path
 import queue
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
@@ -15,12 +16,13 @@ from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 from tkinterdnd2 import DND_FILES, DND_TEXT, TkinterDnD
 
 from . import VERSION
-from .agents import AGENTS, PI_PROVIDER, apply_agent, default_directory, prepare_import, preview_agent, restore_agent
-from .config import (FILES, atomic_write, effective_model_settings, needs_codex_recovery,
-                     read_bytes, switch_codex_login, validate_codex_login, validate_connection)
+from .agents import (AGENTS, PI_PROVIDER, commit_agent_import, commit_agent_restore, default_directory,
+                     prepare_agent_import, prepare_agent_restore, prepare_import, preview_agent)
+from .config import atomic_write, read_bytes, switch_codex_login, validate_codex_login, validate_connection
 from .crypto import (ConfigError, MAX_FILE_BYTES, decode_document, encode_document, is_encrypted)
 from .browser import BROWSERS, BrowserUnavailable
-from .gateway import Gateway, fetch_models, make_connection, management_url, read_browser, test_model
+from .gateway import fetch_models, management_url, read_browser, test_model
+from .model_selection import ModelSelection
 
 TITLE = "CLIProxyAPI 配置助手"
 # One quiet light palette for the main window and every dialog.
@@ -41,10 +43,13 @@ class App(TkinterDnD.Tk):
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.busy = False
         self.widgets = []
-        self.gateway = None
-        self.imported_payload = None
-        self.selected = set()
-        self.key_index = -1
+        self.selection = ModelSelection()
+        self._tree_models = None
+        self._tree_search = ()
+        self._tree_visible = ()
+        self._tree_tags = {}
+        self._tree_selected = set()
+        self._tree_query = None
         self.result_window = None
         self.last_import_plan = None
         self.last_import_outcome = None
@@ -84,7 +89,7 @@ class App(TkinterDnD.Tk):
         self.url.trace_add("write", self._source_changed)
         self.browser.trace_add("write", self._browser_changed)
         self.search.trace_add("write", lambda *_: self._render_models())
-        self.model.trace_add("write", lambda *_: self._clear_preview())
+        self.model.trace_add("write", self._default_changed)
         self.directory.trace_add("write", lambda *_: self._clear_preview())
         self.agent.trace_add("write", lambda *_: self._sync_login_controls())
 
@@ -320,11 +325,12 @@ class App(TkinterDnD.Tk):
         self.preview.delete("1.0", "end")
         self.preview.configure(state="disabled")
 
+    def _default_changed(self, *_):
+        self.selection.default_model = self.model.get()
+        self._clear_preview()
+
     def _source_changed(self, *_):
-        self.gateway = None
-        self.imported_payload = None
-        self.selected.clear()
-        self.key_index = -1
+        self.selection.clear()
         self.key_choice.set("")
         self.keys.configure(values=())
         self.model.set("")
@@ -336,19 +342,54 @@ class App(TkinterDnD.Tk):
         self._source_changed()
 
     def _render_models(self):
-        self.tree.delete(*self.tree.get_children())
-        rows = self.gateway.models if self.gateway else ()
+        rows = self.selection.models
         query = self.search.get().strip().lower()
-        shown = 0
-        for index, row in enumerate(rows):
-            if query and query not in (row["id"] + " " + row["owned_by"]).lower():
-                continue
-            checked = row["id"] in self.selected
-            self.tree.insert("", "end", iid=str(index), values=("☑" if checked else "☐", row["id"], row["owned_by"]),
-                             tags=("checked" if checked else "odd" if shown % 2 else "even",))
-            shown += 1
-        self.count.set(f"共 {len(rows)} 个 · 已勾选 {len(self.selected)} 个" if rows else "尚未获取模型")
-        if shown:
+        if rows is not self._tree_models:
+            if self._tree_tags:
+                self.tree.delete(*(str(index) for index in self._tree_tags))
+            self._tree_models = rows
+            self._tree_search = tuple((row["id"] + " " + row["owned_by"]).lower() for row in rows)
+            self._tree_visible = ()
+            self._tree_tags = {}
+            self._tree_selected = set()
+            self._tree_query = None
+        visible = self._tree_visible
+        if query != self._tree_query:
+            visible = tuple(index for index, text in enumerate(self._tree_search) if not query or query in text)
+        visibility_changed = visible != self._tree_visible
+        changed = self.selection.selected ^ self._tree_selected
+        if visibility_changed or changed:
+            had_rows = bool(self._tree_tags)
+            positions = {index: position for position, index in enumerate(visible)}
+            for index, row in enumerate(rows):
+                if index not in positions and index not in self._tree_tags:
+                    continue
+                if row["id"] not in changed and (not visibility_changed or index not in positions):
+                    continue
+                checked = row["id"] in self.selection.selected
+                tag = "checked" if checked else "odd" if positions.get(index, index) % 2 else "even"
+                values = ("☑" if checked else "☐", row["id"], row["owned_by"])
+                if index not in self._tree_tags:
+                    self.tree.insert("", "end", iid=str(index), values=values, tags=(tag,))
+                elif row["id"] in changed:
+                    self.tree.item(str(index), values=values, tags=(tag,))
+                elif index in positions and self._tree_tags[index] != tag:
+                    self.tree.item(str(index), tags=(tag,))
+                self._tree_tags[index] = tag
+            if visibility_changed and had_rows:
+                shown = {str(index) for index in visible}
+                focused = self.tree.focus()
+                if focused and focused not in shown:
+                    self.tree.focus("")
+                hidden_selection = tuple(item for item in self.tree.selection() if item not in shown)
+                if hidden_selection:
+                    self.tree.selection_remove(*hidden_selection)
+                self.tree.set_children("", *(str(index) for index in visible))
+        self._tree_visible = visible
+        self._tree_selected = set(self.selection.selected)
+        self._tree_query = query
+        self.count.set(f"共 {len(rows)} 个 · 已勾选 {len(self.selection.selected)} 个" if rows else "尚未获取模型")
+        if visible:
             self.empty.place_forget()
         else:
             self.empty.configure(text="没有匹配的模型" if rows else EMPTY_HINT)
@@ -356,22 +397,19 @@ class App(TkinterDnD.Tk):
 
     def _selection_changed(self):
         position = self.tree.yview()[0]
-        choices = [row["id"] for row in self.gateway.models if row["id"] in self.selected] if self.gateway else []
-        self.defaults.configure(values=choices)
-        if self.model.get() not in choices:
-            self.model.set(choices[0] if choices else "")
+        if self._tree_models is not self.selection.models or self._tree_selected != self.selection.selected:
+            # Pass the tuple as a native Tcl list instead of stringifying every model in Python.
+            self.defaults.tk.call(self.defaults._w, "configure", "-values", self.selection.choices)
+        if self.model.get() != self.selection.default_model:
+            self.model.set(self.selection.default_model)
         self._render_models()
         self.tree.yview_moveto(position)
         self._clear_preview()
 
     def _toggle(self, item):
-        if self.busy or not item or not self.gateway:
+        if self.busy or not item or not self.selection.gateway:
             return
-        name = self.gateway.models[int(item)]["id"]
-        if name in self.selected:
-            self.selected.remove(name)
-        else:
-            self.selected.add(name)
+        self.selection.toggle(self.selection.models[int(item)]["id"])
         self._selection_changed()
         self.tree.focus_set()
         if self.tree.exists(item):
@@ -388,8 +426,8 @@ class App(TkinterDnD.Tk):
         return "break"
 
     def _select_all(self, enabled):
-        if self.gateway:
-            self.selected = {row["id"] for row in self.gateway.models} if enabled else set()
+        if self.selection.gateway:
+            self.selection.select_all(enabled)
             self._selection_changed()
 
     def _save_preferences(self):
@@ -410,8 +448,13 @@ class App(TkinterDnD.Tk):
 
     def _initial_directory(self, kind):
         value = self.preferences.get(kind + "_directory")
-        if isinstance(value, str) and Path(value).expanduser().is_dir():
-            return str(Path(value).expanduser())
+        if isinstance(value, str):
+            try:
+                directory = Path(value).expanduser()
+                if directory.is_dir():
+                    return str(directory)
+            except (OSError, RuntimeError, ValueError):
+                pass
         return str(Path.home())
 
     def _remember_path(self, kind, path):
@@ -438,10 +481,9 @@ class App(TkinterDnD.Tk):
             gateway, used_browser = result
             if used_browser != browser:
                 self.browser.set(used_browser)
-            self.gateway = gateway
+            self.selection.use_gateway(gateway)
             self.keys.configure(values=[f"密钥 {i + 1} · 尾号 {key[-4:]}" for i, key in enumerate(gateway.keys)])
             self.keys.current(0)
-            self.key_index = 0
             self._render_models()
             saved = self._save_preferences()
             self.status.set(("外部浏览器读取受限，已切换到内置窗口。" if used_browser != browser else "") +
@@ -450,24 +492,18 @@ class App(TkinterDnD.Tk):
         self._run(work, done, "请在登录窗口完成后台登录；外部浏览器读取受限时会自动打开内置窗口…")
 
     def _key_changed(self, _=None):
-        if self.busy or not self.gateway:
+        if self.busy:
             return
-        gateway, index = self.gateway, self.keys.current()
-        if not 0 <= index < len(gateway.keys):
+        index = self.keys.current()
+        if not self.selection.switch_key(index):
             return
-        # Re-picking the active key must not refetch or drop the selection and imported options.
-        if index == self.key_index and gateway.models:
-            return
-        self.key_index = index
-        self.imported_payload = None
-        self.selected.clear()
+        gateway = self.selection.gateway
         self.model.set("")
         self.defaults.configure(values=())
-        self.gateway = Gateway(gateway.base_url, gateway.keys)
         self._render_models()
         self._clear_preview()
         def done(rows):
-            self.gateway = Gateway(gateway.base_url, gateway.keys, rows)
+            self.selection.use_models(rows)
             self._render_models()
             self.status.set("已按所选密钥重新获取模型，请重新勾选。")
         self._run(lambda: fetch_models(gateway.base_url, gateway.keys[index]), done, "正在验证所选密钥并获取模型…")
@@ -499,17 +535,7 @@ class App(TkinterDnD.Tk):
         return path.absolute()
 
     def _payload(self):
-        if not self.gateway or not self.selected or self.keys.current() < 0:
-            raise ConfigError("请先获取或导入模型，再勾选要使用的模型。")
-        rows = [row for row in self.gateway.models if row["id"] in self.selected]
-        payload = make_connection(self.gateway.base_url, self.gateway.keys[self.keys.current()], rows, self.model.get(),
-                                  require_capabilities=False)
-        if self.imported_payload:
-            payload["provider_settings"].update(self.imported_payload["provider_settings"])
-            if payload["model"] == self.imported_payload["model"]:
-                payload["model_settings"].update(self.imported_payload["model_settings"])
-            payload["model_settings"] = effective_model_settings(payload)
-        return validate_connection(payload)
+        return self.selection.payload()
 
     def _password(self, title="设置加密密码"):
         if not self.password.get() and not self.confirm.get():
@@ -525,8 +551,8 @@ class App(TkinterDnD.Tk):
     def _preview(self):
         try:
             text = preview_agent(self._agent_id(), self._target(), self._payload())
-        except ConfigError as error:
-            self._error(str(error))
+        except (ConfigError, OSError) as error:
+            self._error(str(error) if isinstance(error, ConfigError) else "无法读取目标软件配置，请检查目录权限和文件状态。")
             return
         self._clear_preview()
         self.preview.configure(state="normal")
@@ -551,7 +577,7 @@ class App(TkinterDnD.Tk):
             self._error(str(error))
             return
         protocol = AGENTS[agent].protocol
-        self._run(lambda: test_model(plan.payload, protocol), self.status.set,
+        self._run(lambda: test_model(plan.payload, protocol, agent=agent), self.status.set,
                   f"正在实测 {plan.default_model}，可能消耗少量模型额度…")
 
     def _show_import_result(self, agent, plan, backup=None, error=None, recovered=False):
@@ -649,17 +675,12 @@ class App(TkinterDnD.Tk):
             self.result_window.withdraw()
         try:
             agent = self._agent_id()
-            plan = prepare_import(agent, self._payload())
+            prepared = prepare_agent_import(agent, self._target(), self._payload())
+            plan = prepared.plan
             if plan.payload is None:
                 self._show_import_result(agent, plan)
                 return
-            target, payload = self._target(), plan.payload
-            if agent == "codex":
-                config_path = target / FILES[0]
-                existing = read_bytes(config_path) if config_path.exists() else None
-                self.last_codex_recovery = needs_codex_recovery(existing)
-            # Validate and render before asking for a password or backup destination.
-            preview_agent(agent, target, payload)
+            self.last_codex_recovery = prepared.recovered
             backup = self.backup_enabled.get()
             password = self._password("设置备份密码") if backup and self.backup_encrypted.get() else None
             if backup and self.backup_encrypted.get() and password is None:
@@ -667,8 +688,8 @@ class App(TkinterDnD.Tk):
             location = self._backup_location(agent) if backup else None
             if backup and location is None:
                 return
-        except ConfigError as error:
-            self._error(str(error))
+        except (ConfigError, OSError) as error:
+            self._error(str(error) if isinstance(error, ConfigError) else "无法读取目标软件配置，请检查目录权限和文件状态。")
             return
         def done(path):
             saved = self._save_preferences()
@@ -677,7 +698,7 @@ class App(TkinterDnD.Tk):
             self._show_import_result(agent, plan, backup=path, recovered=self.last_codex_recovery)
             if not saved:
                 self.status.set(self.status.get() + "\n保存路径偏好失败，下次可能无法记住。")
-        self._run(lambda: apply_agent(agent, target, payload, password, backup=backup, backup_path=location),
+        self._run(lambda: commit_agent_import(prepared, password, backup=backup, backup_path=location),
                   done, f"正在导入 {len(plan.accepted)} 个兼容模型，跳过 {len(plan.skipped)} 个…",
                   failed=lambda error: self._show_import_result(agent, plan, error=error,
                                                                 recovered=self.last_codex_recovery))
@@ -727,14 +748,7 @@ class App(TkinterDnD.Tk):
             password = simpledialog.askstring(TITLE, "输入备份的解密密码", show="•", parent=self) if encrypted else None
             if encrypted and password is None:
                 return
-            # Verify ownership and password before offering a destination for the undo snapshot.
-            document = decode_document(content, password)
-            expected_agent = document.get("agent", "codex")
-            if (agent == "claude-code" and expected_agent == "claude" and isinstance(document.get("files"), dict)
-                    and set(document["files"]) == {"settings.json"}):
-                expected_agent = "claude-code"
-            if document.get("kind") != "backup" or expected_agent != agent or document.get("directory") != str(target):
-                raise ConfigError("该备份不属于当前软件或配置目录。")
+            prepared = prepare_agent_restore(agent, target, content, password)
             location = self._backup_location(agent)
             if location is None:
                 return
@@ -743,7 +757,7 @@ class App(TkinterDnD.Tk):
         except (ConfigError, OSError) as error:
             self._error(str(error) if isinstance(error, ConfigError) else "无法读取备份文件。")
             return
-        self._run(lambda: restore_agent(agent, target, content, password, backup_path=location),
+        self._run(lambda: commit_agent_restore(prepared, password, backup_path=location),
                   lambda path: self.status.set("恢复完成。恢复前的状态已保存：" + str(path)), "正在恢复备份…")
 
     def _export(self):
@@ -865,15 +879,9 @@ class App(TkinterDnD.Tk):
             self._error(str(error))
             return
         def done(payload):
-            rows = tuple({"id": row["slug"], "owned_by": "导入节点", "codex": deepcopy(row)}
-                         for row in payload["catalog"]["models"])
-            self.imported_payload = payload
-            self.gateway = Gateway(payload["base_url"], (payload["api_key"],), rows)
+            self.selection.use_connection(payload)
             self.keys.configure(values=("导入节点的客户端密钥",))
             self.keys.current(0)
-            self.key_index = 0
-            self.selected = {row["id"] for row in rows}
-            self.model.set(payload["model"])
             self._selection_changed()
             if getattr(self, "import_window", None) and self.import_window.winfo_exists():
                 self.import_window.destroy()
@@ -948,8 +956,7 @@ class App(TkinterDnD.Tk):
             self.status.set("当前操作尚未完成，请等待后再关闭。")
             return
         self._save_preferences()
-        self.gateway = None
-        self.imported_payload = None
+        self.selection.clear()
         self.password.set("")
         self.confirm.set("")
         self.destroy()
@@ -987,26 +994,29 @@ def main():
     parser.add_argument("--self-check", action="store_true")
     parser.add_argument("--self-check-report", type=Path)
     options = parser.parse_args()
-    try:
-        app = App(management_address=options.management_url)
-    except (tk.TclError, RuntimeError):
-        raise SystemExit("桌面组件无法启动，请使用包含 Tk 的 Python 3.11 以上环境。") from None
-    if options.self_check:
-        from .self_check import run_self_check
-        app.withdraw()
-        failed = False
+    preferences = tempfile.TemporaryDirectory(prefix="cliproxy-check-preferences-") if options.self_check else nullcontext()
+    with preferences as check_directory:
         try:
-            report = run_self_check(app)
-        except Exception as error:
-            failed = True
-            report = {"version": VERSION, "error": str(error)}
-        finally:
-            app.destroy()
-        if options.self_check_report:
-            options.self_check_report.parent.mkdir(parents=True, exist_ok=True)
-            options.self_check_report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(report, ensure_ascii=False))
-        if failed:
-            raise SystemExit(1)
-    else:
-        app.mainloop()
+            app = App(management_address=options.management_url,
+                      preferences_path=Path(check_directory) / "preferences.json" if check_directory else None)
+        except (tk.TclError, RuntimeError):
+            raise SystemExit("桌面组件无法启动，请使用包含 Tk 的 Python 3.11 以上环境。") from None
+        if options.self_check:
+            from .self_check import run_self_check
+            app.withdraw()
+            failed = False
+            try:
+                report = run_self_check(app)
+            except Exception as error:
+                failed = True
+                report = {"version": VERSION, "error": str(error)}
+            finally:
+                app.destroy()
+            if options.self_check_report:
+                options.self_check_report.parent.mkdir(parents=True, exist_ok=True)
+                options.self_check_report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps(report, ensure_ascii=False))
+            if failed:
+                raise SystemExit(1)
+        else:
+            app.mainloop()

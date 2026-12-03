@@ -62,6 +62,7 @@ jobs:
         env:
           TASK_PYTHON: ${{ matrix.python }}
         run: |
+          node --version
           "$TASK_PYTHON" -m unittest discover -s tests -v
           "$TASK_PYTHON" -m compileall -q cliproxy_config scripts tests launch.py
           "$TASK_PYTHON" launch.py --self-check
@@ -113,6 +114,31 @@ jobs:
           release_tag="v$RELEASE_VERSION"
           if gh release view "$release_tag" >/dev/null 2>&1; then
             echo "Release $release_tag already exists; choose a new version before publishing."
+            exit 1
+          fi
+          if ! remote_tags="$(git ls-remote --tags origin "refs/tags/$release_tag" "refs/tags/$release_tag^{}")"; then
+            echo "Cannot verify the remote release tag; publishing stopped."
+            exit 1
+          fi
+          tag_object=""
+          tag_commit=""
+          while IFS=$'\t' read -r object reference; do
+            if [[ -z "$object" && -z "$reference" ]]; then
+              continue
+            fi
+            case "$reference" in
+              "refs/tags/$release_tag") tag_object="$object" ;;
+              "refs/tags/$release_tag^{}") tag_commit="$object" ;;
+              *) echo "Unexpected remote tag response; publishing stopped."; exit 1 ;;
+            esac
+          done <<< "$remote_tags"
+          if [[ -n "$tag_commit" && -z "$tag_object" ]]; then
+            echo "Incomplete remote tag response; publishing stopped."
+            exit 1
+          fi
+          tag_commit="${tag_commit:-$tag_object}"
+          if [[ -n "$tag_commit" && "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "Release tag $release_tag points to a different source revision; publishing stopped."
             exit 1
           fi
           gh release create "$release_tag" dist/*.zip dist/*.check.json dist/SHA256SUMS \

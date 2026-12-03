@@ -12,6 +12,7 @@ import urllib.request
 import truststore
 
 from .config import MAX_LOCAL_BYTES, effective_model_settings, validate_connection
+from .claude_models import MODEL_ID_FIELD, catalog_mapping, resolve_model
 from .crypto import ConfigError
 from .model_support import DISCOVERY_FIELDS, codex_capability_error
 
@@ -64,7 +65,41 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _request(base_url: str, key: str, path: str, body: dict | None = None, *, allow_not_found=False) -> dict:
+def _http_error_hint(error: urllib.error.HTTPError) -> str:
+    hints = {401: "客户端密钥无效", 403: "没有访问权限", 404: "接口或所选模型不存在",
+             429: "服务端拒绝请求，可能涉及额度、限速或请求内容，需检查服务端诊断",
+             503: "上游授权不可用，可能处于冷却或登录已失效"}
+    hint = hints.get(error.code, "服务调用失败")
+    detail = {}
+    try:
+        content = error.read(16385) if error.fp is not None else b""
+        document = json.loads(content) if len(content) <= 16384 else {}
+        if isinstance(document, dict):
+            value = document.get("error", document)
+            if isinstance(value, dict):
+                detail = value
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        pass
+    codes = [detail.get(field) for field in ("status", "code", "type")]
+    if error.code == 429 and "RESOURCE_EXHAUSTED" in codes:
+        hint = "上游返回 RESOURCE_EXHAUSTED，可能涉及额度、限速或请求内容，需检查服务端诊断"
+    elif error.code in (429, 503) and "auth_unavailable" in codes:
+        hint = "上游授权暂不可用，需检查服务端凭据状态"
+
+    # Only bounded numeric delays are displayable; messages and other headers
+    # can contain credentials, account names or upstream addresses.
+    delays = [(error.headers or {}).get("Retry-After"), detail.get("retry_after_seconds"), detail.get("retry_after")]
+    for value in delays:
+        if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 5:
+            value = int(value)
+        if type(value) is int and 0 <= value <= 86400:
+            hint += f"；服务端建议 {value} 秒后重试"
+            break
+    return hint
+
+
+def _request(base_url: str, key: str, path: str, body: dict | None = None, *, allow_not_found=False,
+             anthropic=False) -> dict:
     # Validate origin and headers before constructing an authenticated request.
     base_url = base_url.rstrip("/")
     if not base_url.endswith("/v1"):
@@ -75,9 +110,9 @@ def _request(base_url: str, key: str, path: str, body: dict | None = None, *, al
     headers = {"Authorization": "Bearer " + key, "Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
-    # CLIProxyAPI uses anthropic-version for protocol-specific model naming.
-    # Discovery, Responses and Chat Completions must retain native model IDs.
-    if path == "/messages":
+    # Native discovery and Codex capabilities must keep their original IDs.
+    # Only the separate Anthropic catalog requests the server's desktop aliases.
+    if anthropic or path == "/messages":
         headers["anthropic-version"] = "2023-06-01"
     request = urllib.request.Request(base_url + path,
         data=None if body is None else json.dumps(body).encode("utf-8"), headers=headers)
@@ -93,12 +128,13 @@ def _request(base_url: str, key: str, path: str, body: dict | None = None, *, al
             raise ValueError()
         return result
     except urllib.error.HTTPError as error:
-        if allow_not_found and error.code == 404:
-            return {}
-        hints = {401: "客户端密钥无效", 403: "没有访问权限", 404: "接口或所选模型不存在",
-                 429: "额度不足或请求过于频繁", 503: "上游授权不可用，可能处于冷却或登录已失效"}
-        raise ConfigError(f"HTTP {error.code}：{hints.get(error.code, '服务调用失败')}。后台模型目录不代表实际调用一定可用。") from None
-    except (OSError, ValueError, TypeError):
+        try:
+            if allow_not_found and error.code == 404:
+                return {}
+            raise ConfigError(f"HTTP {error.code}：{_http_error_hint(error)}。后台模型目录不代表实际调用一定可用。") from None
+        finally:
+            error.close()
+    except (OSError, ValueError, TypeError, RecursionError):
         raise ConfigError("连接失败：请检查网络、系统信任的 HTTPS 证书及后台地址。") from None
 
 
@@ -127,6 +163,15 @@ def fetch_models(base_url: str, key: str) -> tuple[dict, ...]:
         seen.add(name)
         if name in models:
             models[name]["codex"] = deepcopy(row)
+    try:
+        aliases = _request(base_url, key, "/models", anthropic=True, allow_not_found=True).get("data", [])
+        mapping = catalog_mapping(models, aliases)
+    except (ConfigError, ValueError, TypeError):
+        # Desktop compatibility is optional. Other clients keep the native
+        # catalog; desktop import explains missing routes for individual rows.
+        mapping = {}
+    for name, alias in mapping.items():
+        models[name][MODEL_ID_FIELD] = alias
     return tuple(models[key] for key in sorted(models))
 
 
@@ -149,11 +194,17 @@ def make_connection(base_url: str, key: str, models: list[dict], default: str, *
     return payload
 
 
-def test_model(payload: dict, protocol: str) -> str:
+def test_model(payload: dict, protocol: str, *, agent: str | None = None) -> str:
     validate_connection(payload)
     model = payload["model"]
+    request_model = model
+    if agent == "claude":
+        row = next(row for row in payload["catalog"]["models"] if row["slug"] == model)
+        request_model = resolve_model(row)
+        if not request_model:
+            raise ConfigError("所选模型缺少 Claude 桌面兼容路由，请重新获取模型后再试。")
     if protocol == "messages":
-        path, body = "/messages", {"model": model, "max_tokens": 32,
+        path, body = "/messages", {"model": request_model, "max_tokens": 32,
             "messages": [{"role": "user", "content": "Reply only OK."}]}
     elif protocol == "chat":
         path, body = "/chat/completions", {"model": model, "max_tokens": 32,
@@ -167,11 +218,25 @@ def test_model(payload: dict, protocol: str) -> str:
         raise ConfigError("不支持的接口协议。")
     result = _request(payload["base_url"], payload["api_key"], path, body)
     if protocol == "responses":
-        valid = result.get("status") == "completed" and bool(result.get("output"))
+        output = result.get("output")
+        valid = result.get("status") == "completed" and isinstance(output, list) and any(
+            isinstance(item, dict) and item.get("type") == "message"
+            and isinstance(item.get("content"), list) and any(
+                isinstance(part, dict) and part.get("type") == "output_text"
+                and isinstance(part.get("text"), str) and part["text"].strip()
+                for part in item["content"]) for item in output)
     elif protocol == "messages":
-        valid = bool(result.get("content")) and result.get("type") == "message"
+        content = result.get("content")
+        valid = (result.get("type") == "message" and result.get("stop_reason") in ("end_turn", "stop_sequence")
+                 and isinstance(content, list) and any(isinstance(part, dict) and part.get("type") == "text"
+                     and isinstance(part.get("text"), str) and part["text"].strip() for part in content))
     else:
-        valid = bool(result.get("choices"))
+        choices = result.get("choices")
+        valid = isinstance(choices, list) and any(
+            isinstance(choice, dict) and choice.get("finish_reason") == "stop"
+            and isinstance(choice.get("message"), dict)
+            and isinstance(choice["message"].get("content"), str)
+            and choice["message"]["content"].strip() for choice in choices)
     if not valid:
         raise ConfigError("服务器返回了未完成或无效的模型响应，尚不能确认该模型可用。")
     return f"{model} · {protocol} 接口调用成功"

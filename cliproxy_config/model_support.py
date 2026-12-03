@@ -6,10 +6,13 @@ from dataclasses import dataclass, field
 import re
 
 from .config import effective_model_settings, validate_connection
+from .claude_models import MODEL_ID_FIELD, resolve_model
+from .crypto import ConfigError
 
 # Preserve discovery metadata in portable nodes instead of guessing capabilities.
 DISCOVERY_FIELDS = ("type", "model_type", "task", "architecture", "supported_in_api", "input_modalities",
-                    "output_modalities", "supported_endpoints", "endpoints", "api", "wire_api", "capabilities")
+                    "output_modalities", "supported_endpoints", "endpoints", "api", "wire_api", "capabilities",
+                    MODEL_ID_FIELD)
 _PROTOCOLS = {
     "responses": "responses", "openai-responses": "responses", "v1/responses": "responses",
     "chat": "chat", "chat/completions": "chat", "v1/chat/completions": "chat", "chat_completions": "chat",
@@ -100,10 +103,8 @@ def incompatibility_reason(agent: str, row: dict, protocol: str) -> str:
     if reason:
         return reason
     if agent == "claude":
-        name = row["slug"].lower()
-        if (not re.search(r"(?:^|[-/.:_])claude(?:[-/.:_]|$)", name)
-                or re.search(r"gpt|gemini|grok|qwen|deepseek|llama|kimi|mistral|openai", name)):
-            return "Claude 桌面版仅接受 Claude 模型路由，会过滤其他厂商的模型；这是桌面端限制。"
+        if not resolve_model(row):
+            return "缺少 Claude 桌面兼容路由，请重新获取模型；服务端需提供 Claude 兼容模型目录。"
     if row.get("supported_in_api") is False:
         return "后台能力目录声明此模型不支持 API 调用。"
     advertised = {_PROTOCOLS[e] for e in _endpoints(row) if e in _PROTOCOLS}
@@ -139,14 +140,18 @@ def plan_import(agent: str, payload: dict, protocol: str) -> ImportPlan:
     names = tuple(row["slug"] for row in accepted)
     desired = None
     if names:
-        desired = deepcopy(payload)
-        desired["catalog"]["models"] = deepcopy(accepted)
+        desired = dict(payload, catalog=dict(payload["catalog"], models=accepted))
         if desired["model"] not in names:
             desired["model"] = names[0]
             # Context limits and reasoning options belong to the previous default.
             desired["model_settings"] = {}
         desired["model_settings"] = effective_model_settings(desired)
-        validate_connection(desired)
+        # Filtering validated rows and selecting one of them preserve the schema.
+        # Detach only the final payload, without copying discarded models first.
+        try:
+            desired = deepcopy(desired)
+        except RecursionError:
+            raise ConfigError("模型目录嵌套过深，无法导入。") from None
     return ImportPlan(desired, names, tuple(SkippedModel(row["slug"], skipped[row["slug"]])
         for row in rows if row["slug"] in skipped), payload["model"])
 

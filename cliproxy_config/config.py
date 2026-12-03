@@ -21,6 +21,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from .crypto import ConfigError, decode_document, encode_document, encrypt
+from .claude_models import metadata_error
 
 PROVIDER = "linux-manager-cliproxyapi"
 FILES = ("config.toml", "linux-manager-cliproxyapi.key", "linux-manager-cliproxyapi-models.json")
@@ -67,7 +68,8 @@ def atomic_write(path: Path, content: bytes, mode: int = 0o600) -> None:
 
 
 def _text(value, label, limit=1024):
-    if not isinstance(value, str) or not value or len(value) > limit or any(ord(c) < 32 for c in value):
+    if (not isinstance(value, str) or not value or len(value) > limit
+            or any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in value)):
         raise ConfigError(label + "格式不正确。")
     return value
 
@@ -92,7 +94,8 @@ def _settings(values, allowed):
         if key == "supports_websockets":
             valid = type(value) is bool
         elif key in {"model_reasoning_effort", "model_reasoning_summary", "model_verbosity"}:
-            valid = isinstance(value, str) and 0 < len(value) <= 64 and not any(ord(c) < 32 for c in value)
+            valid = (isinstance(value, str) and 0 < len(value) <= 64
+                     and not any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in value))
         else:
             valid = type(value) is int and 0 <= value <= 2**31 - 1
         if not valid:
@@ -116,6 +119,9 @@ def validate_connection(payload: dict) -> dict:
         if not isinstance(row, dict):
             raise ConfigError("模型目录包含无效项目。")
         slugs.append(_text(row.get("slug"), "模型名称"))
+        route_error = metadata_error(row)
+        if route_error:
+            raise ConfigError(route_error)
         if "context_window" in row and (type(row["context_window"]) is not int or not 0 < row["context_window"] <= 2**31 - 1):
             raise ConfigError("模型上下文窗口格式不正确。")
         if "supported_reasoning_levels" in row:
@@ -134,7 +140,7 @@ def validate_connection(payload: dict) -> dict:
     try:
         if len(json.dumps(catalog, ensure_ascii=False, allow_nan=False).encode()) > MAX_LOCAL_BYTES:
             raise ConfigError("模型目录过大。")
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         raise ConfigError("模型目录格式不正确。") from None
     return payload
 
@@ -167,7 +173,7 @@ def _codex_document(original: bytes | None):
     recovered = False
     try:
         document = tomlkit.parse((original or b"").decode("utf-8"))
-    except (UnicodeError, tomlkit.exceptions.ParseError):
+    except (UnicodeError, tomlkit.exceptions.ParseError, RecursionError):
         # The import is an explicit request to replace the active route. Keep
         # the raw bytes in the transaction snapshot so backup/rollback can
         # still restore the broken file exactly.
@@ -235,7 +241,7 @@ def render_config(original: bytes | None, payload: dict, directory: Path, platfo
         if checked["model_provider"] != PROVIDER or checked["model"] != payload["model"]:
             raise ValueError()
         return output
-    except (ValueError, UnicodeError, TypeError, KeyError, tomlkit.exceptions.ParseError):
+    except (ValueError, UnicodeError, TypeError, KeyError, tomlkit.exceptions.ParseError, RecursionError):
         raise ConfigError("目标配置格式错误，未覆盖任何文件。") from None
 
 
@@ -250,7 +256,7 @@ def _login_document(content: bytes | None):
         if "new_thread" in document.get("models", {}) and not isinstance(document["models"]["new_thread"], dict):
             raise ValueError()
         return document
-    except (ValueError, TypeError, UnicodeError, tomlkit.exceptions.ParseError):
+    except (ValueError, TypeError, UnicodeError, tomlkit.exceptions.ParseError, RecursionError):
         raise ConfigError("Codex 配置格式错误，请先修复 config.toml，未切换登录方式。") from None
 
 
@@ -280,7 +286,7 @@ def _login_state(content: bytes | None) -> dict:
             if route.get("model_provider", "openai") != expected:
                 raise ValueError()
         return state
-    except (ValueError, TypeError, UnicodeError, ConfigError):
+    except (ValueError, TypeError, UnicodeError, ConfigError, RecursionError):
         raise ConfigError("Codex 登录切换记录损坏，未覆盖任何配置。请先恢复有效备份。") from None
 
 
@@ -322,8 +328,7 @@ def render_codex_import(before: dict, payload: dict, directory: Path) -> dict[st
         pass
     output = render_config(original["data"] if original else None, payload, directory)
     document = _login_document(output)
-    if saved:
-        document.pop("forced_login_method", None)
+    document.pop("forced_login_method", None)
     _remember_login(document, state)
     return {FILES[0]: tomlkit.dumps(document).encode("utf-8"),
             FILES[1]: payload["api_key"].encode("utf-8"),
@@ -459,7 +464,7 @@ def _backup_states(payload: dict, files=CODEX_FILES) -> dict:
                 raise ValueError()
         if LOGIN_STATE_FILE in states and states[LOGIN_STATE_FILE]:
             _login_state(states[LOGIN_STATE_FILE]["data"])
-    except (ValueError, TypeError, UnicodeError, YAMLError):
+    except (ValueError, TypeError, UnicodeError, YAMLError, RecursionError):
         raise ConfigError("恢复备份内容损坏。") from None
     return states
 

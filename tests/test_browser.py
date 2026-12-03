@@ -10,8 +10,114 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from cliproxy_config.browser import BrowserUnavailable, _native_eval, read_builtin, read_native
+from cliproxy_config.browser import (BrowserUnavailable, _capture_state, _native_eval,
+                                     browser_main, read_builtin, read_native)
 from cliproxy_config.crypto import ConfigError
+
+
+class BrowserStateTests(unittest.TestCase):
+    def test_capture_result_only_returns_client_keys_or_known_reason_codes(self):
+        result = _capture_state({'status': 'ok', 'keys': ['fixture-client'],
+                                 'managementKey': 'fixture-management', 'cookie': 'fixture-cookie'})
+        self.assertEqual(result, {'status': 'ok', 'keys': ['fixture-client']})
+        self.assertEqual(_capture_state({'status': 'waiting', 'reason': 'invalid_storage',
+                                         'message': 'fixture-private'}),
+                         {'status': 'waiting', 'reason': 'invalid_storage'})
+        for reason in ('fixture-private', {'token': 'fixture-private'}, None):
+            self.assertEqual(_capture_state({'reason': reason}), {'status': 'waiting'})
+        for keys in (None, [''], ['fixture\nclient'], [{}], ['x' * 8193], ['x'] * 257):
+            self.assertEqual(_capture_state({'status': 'ok', 'keys': keys}), {'status': 'ok', 'keys': []})
+
+    def test_both_readers_strip_extra_fields_before_returning(self):
+        result = {'status': 'ok', 'keys': ['fixture-client'], 'managementKey': 'fixture-management'}
+        def launch(args, **kwargs):
+            Path(args[-1]).write_text(json.dumps(result), encoding='utf-8')
+            return mock.Mock()
+        with mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=launch):
+            self.assertEqual(read_builtin('https://fixture.invalid', 'https://fixture.invalid'),
+                             {'status': 'ok', 'keys': ['fixture-client']})
+        with mock.patch('cliproxy_config.browser.sys.platform', 'darwin'), \
+             mock.patch('cliproxy_config.browser._native_eval', side_effect=[{}, result, {}]):
+            self.assertEqual(read_native('https://fixture.invalid', 'Chrome', 'https://fixture.invalid'),
+                             {'status': 'ok', 'keys': ['fixture-client']})
+
+    def test_builtin_reports_safe_reason_instead_of_exposing_page_messages(self):
+        for reason, expected in (('unsupported_storage', '保存格式'), ('login_required', '可能已失效'),
+                                 ('service_unavailable', '无需反复重新登录'),
+                                 ('permission_denied', '访问限制'),
+                                 ('connection_failed', '网络'), ('unsupported_api', '配置接口')):
+            def launch(args, **kwargs):
+                Path(args[-1]).write_text(json.dumps({'status': 'cancelled', 'reason': reason,
+                    'message': 'fixture-private'}), encoding='utf-8')
+                return mock.Mock()
+            with self.subTest(reason=reason), \
+                 mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=launch):
+                with self.assertRaisesRegex(ConfigError, expected) as error:
+                    read_builtin('https://fixture.invalid', 'https://fixture.invalid')
+                self.assertNotIn('fixture-private', str(error.exception))
+
+    def test_native_reader_retains_safe_reason_until_the_tab_is_closed(self):
+        with mock.patch('cliproxy_config.browser.sys.platform', 'darwin'), \
+             mock.patch('cliproxy_config.browser.time.sleep'), \
+             mock.patch('cliproxy_config.browser._native_eval', side_effect=[{},
+                 {'status': 'waiting', 'reason': 'service_unavailable'}, {'status': 'closed'}, {}]):
+            with self.assertRaisesRegex(ConfigError, '无需反复重新登录'):
+                read_native('https://fixture.invalid', 'Chrome', 'https://fixture.invalid')
+
+    def test_known_backend_errors_do_not_open_another_login_window_after_timeout(self):
+        with mock.patch('cliproxy_config.browser.sys.platform', 'darwin'), \
+             mock.patch('cliproxy_config.browser.time.sleep'), \
+             mock.patch('cliproxy_config.browser.time.monotonic', side_effect=[0, 0, 181]), \
+             mock.patch('cliproxy_config.browser._native_eval', side_effect=[{},
+                 {'status': 'waiting', 'reason': 'service_unavailable'}, {}]):
+            with self.assertRaisesRegex(ConfigError, '无需反复重新登录') as error:
+                read_native('https://fixture.invalid', 'Chrome', 'https://fixture.invalid')
+            self.assertNotIsInstance(error.exception, BrowserUnavailable)
+        with mock.patch('cliproxy_config.browser.sys.platform', 'darwin'), \
+             mock.patch('cliproxy_config.browser.time.sleep'), \
+             mock.patch('cliproxy_config.browser.time.monotonic', side_effect=[0, 0, 181]), \
+             mock.patch('cliproxy_config.browser._native_eval', side_effect=[{}, {'status': 'waiting'}, {}]):
+            with self.assertRaises(BrowserUnavailable):
+                read_native('https://fixture.invalid', 'Chrome', 'https://fixture.invalid')
+
+    def test_native_window_worker_only_writes_sanitized_results(self):
+        for success in (False, True):
+            with self.subTest(success=success), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                output = root / 'result.json'
+                webview = mock.MagicMock()
+                window = webview.create_window.return_value
+                waiting = {'status': 'waiting', 'reason': 'unsupported_storage', 'message': 'fixture-private'}
+                results = [waiting]
+                if success:
+                    results.append({'status': 'ok', 'keys': ['fixture-client'],
+                                    'managementKey': 'fixture-management'})
+                window.evaluate_js.side_effect = results
+                event = mock.Mock()
+                event.wait.side_effect = [False] * len(results) + [True]
+                webview.start.side_effect = lambda capture, **kwargs: capture()
+                with mock.patch.dict(sys.modules, {'webview': webview}), \
+                     mock.patch('cliproxy_config.browser.threading.Event', return_value=event):
+                    browser_main(['https://fixture.invalid/management.html', 'https://fixture.invalid',
+                                  str(output), str(root / 'browser-data')])
+                expected = ({'status': 'ok', 'keys': ['fixture-client']} if success else
+                            {'status': 'cancelled', 'reason': 'unsupported_storage'})
+                self.assertEqual(json.loads(output.read_bytes()), expected)
+                if os.name == 'posix':
+                    self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn('fixture-management', output.read_text())
+                self.assertNotIn('fixture-private', output.read_text())
+                self.assertIn('保存格式', window.set_title.call_args.args[0])
+
+    def test_frozen_builtin_uses_the_same_browser_reader_entrypoint(self):
+        def launch(args, **kwargs):
+            Path(args[-1]).write_text('{"status":"ok","keys":["fixture-client"]}', encoding='utf-8')
+            return mock.Mock()
+        with mock.patch('cliproxy_config.browser.sys.frozen', True, create=True), \
+             mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=launch) as process:
+            self.assertEqual(read_builtin('https://fixture.invalid', 'https://fixture.invalid')['keys'],
+                             ['fixture-client'])
+            self.assertEqual(process.call_args.args[0][:2], [sys.executable, '--browser-reader'])
 
 
 class BrowserReaderTests(unittest.TestCase):
@@ -64,7 +170,7 @@ class BrowserReaderTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'darwin', 'Real WebKit integration requires macOS')
     def test_real_webview_reads_xhr_and_fetch_without_a_cli_or_extension(self):
-        for transport in ('xhr','fetch','saved-login','obfuscated-login','fetch-url','subpath'):
+        for transport in ('xhr','fetch','saved-login','obfuscated-login','obfuscated-login-v2','fetch-url','subpath'):
             with self.subTest(transport=transport), tempfile.TemporaryDirectory() as temporary:
                 root=Path(temporary).resolve()
                 method = ("const x=new XMLHttpRequest();x.open('GET','/v0/management/config');"
@@ -76,14 +182,17 @@ class BrowserReaderTests(unittest.TestCase):
                 if prefix:
                     method = method.replace('/v0/management/config', prefix+'/v0/management/config')
                     method = "fetch('/v0/management/config',{headers:{Authorization:'Bearer fixture-management'}});" + method
-                if transport in ('saved-login','obfuscated-login'):
+                if transport in ('saved-login','obfuscated-login','obfuscated-login-v2'):
+                    legacy = transport == 'obfuscated-login'
+                    mask = "'cli-proxy-api-webui::secure-storage|'+location.host" + ("+'|'+navigator.userAgent" if legacy else '')
+                    version = 'v1' if legacy else 'v2'
                     method = """let data=JSON.stringify({state:{apiBase:location.origin,managementKey:'fixture-management'}});
                     OBFUSCATE
                     localStorage.setItem('cli-proxy-auth',data);""".replace('OBFUSCATE',
-                        "const mask=new TextEncoder().encode('cli-proxy-api-webui::secure-storage|'+location.host+'|'+navigator.userAgent);"
+                        f"const mask=new TextEncoder().encode({mask});"
                         "const bytes=new TextEncoder().encode(data);"
-                        "data='enc::v1::'+btoa(String.fromCharCode(...bytes.map((n,i)=>n^mask[i%mask.length])));"
-                        if transport=='obfuscated-login' else '')
+                        f"data='enc::{version}::'+btoa(String.fromCharCode(...bytes.map((n,i)=>n^mask[i%mask.length])));"
+                        if transport.startswith('obfuscated-login') else '')
                 class Handler(BaseHTTPRequestHandler):
                     def do_GET(self):
                         self.send_response(200)
@@ -95,7 +204,7 @@ class BrowserReaderTests(unittest.TestCase):
                             self.wfile.write(b'{"api-keys":["wrong-scope-client"]}')
                         else:
                             self.send_header('Content-Type','text/html');self.end_headers()
-                            body=method if transport in ('saved-login','obfuscated-login') else 'setTimeout(()=>{'+method+'},1500);'
+                            body=method if transport in ('saved-login','obfuscated-login','obfuscated-login-v2') else 'setTimeout(()=>{'+method+'},1500);'
                             self.wfile.write(('<title>Local browser test</title><script>'+body+'</script>').encode())
                     def log_message(self,*args): pass
                 server=ThreadingHTTPServer(('127.0.0.1',0),Handler)

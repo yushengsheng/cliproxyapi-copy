@@ -84,6 +84,24 @@ def windows_version_file() -> Path:
     return path
 
 
+def macos_tkdnd_data(architectures: tuple[str, ...]) -> list[tuple[Path, str]]:
+    """Supplement the host-based tkinterdnd2 hook for explicit target slices."""
+    import tkinter
+
+    root = Path(distribution("tkinterdnd2").locate_file("tkinterdnd2/tkdnd"))
+    tcl_major = int(tkinter.Tcl().eval("info tclversion").split(".")[0])
+    data = []
+    for architecture in architectures:
+        directory = root / ("osx-" + ("x64" if architecture == "x86_64" else architecture))
+        tcl9_directory = directory.with_name(directory.name + "-tcl9")
+        if tcl_major >= 9 and tcl9_directory.is_dir():
+            directory = tcl9_directory
+        if not directory.is_dir():
+            raise SystemExit("macOS 构建缺少对应架构的拖拽组件，已停止构建。")
+        data.append((directory, "tkinterdnd2/tkdnd/" + directory.name))
+    return data
+
+
 def main():
     parser = argparse.ArgumentParser(description="构建自带运行环境的桌面程序")
     parser.add_argument("--target-arch", choices=("arm64", "x86_64", "universal2"))
@@ -94,13 +112,22 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
     ensure_static_crypto()
     command = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
-               "--name", "CLIProxyAPI-Config", "--collect-all", "tkinterdnd2", "--collect-all", "webview",
+               "--name", "CLIProxyAPI-Config", "--exclude-module", "webview.__pyinstaller",
                "--osx-bundle-identifier", "local.cliproxyapi.config", "--distpath", str(ROOT / "dist"),
                "--workpath", str(ROOT / "build"), str(ROOT / "launch.py")]
+    # Package hooks collect native drag-and-drop libraries and WebView assets.
+    # Collecting every submodule also includes webview's build-only hook code.
     if options.target_arch:
         if sys.platform != "darwin":
             parser.error("--target-arch 仅用于 macOS；请在对应架构的 Windows 上构建。")
         command.extend(["--target-arch", options.target_arch])
+        if options.target_arch == "universal2":
+            supplementary_architectures = ("arm64", "x86_64")
+        else:
+            supplementary_architectures = (options.target_arch,) if options.target_arch != platform.machine() else ()
+        if supplementary_architectures:
+            for source, destination in macos_tkdnd_data(supplementary_architectures):
+                command.extend(["--add-data", str(source) + ":" + destination])
     if sys.platform == "win32":
         command.extend(["--version-file", str(windows_version_file())])
     for package in ("cryptography", "cffi", "pycparser", "tomlkit", "tkinterdnd2", "truststore", "ruamel.yaml", "ruamel.yaml.clib", "pyinstaller", "pywebview", "proxy_tools", "bottle", "typing_extensions"):

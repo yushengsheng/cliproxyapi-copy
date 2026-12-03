@@ -106,6 +106,19 @@ class CodexLoginModeTests(unittest.TestCase):
         config.switch_codex_login(self.directory, 'cliproxyapi', backup=False)
         self.assertEqual(self.document()['model'], 'fixture-second')
 
+    def test_first_import_clears_official_login_requirement_and_remembers_official_model(self):
+        document = config._login_document(self.original)
+        document['forced_login_method'] = 'chatgpt'
+        config.atomic_write(self.directory / config.FILES[0], config.tomlkit.dumps(document).encode())
+        self.assertFalse((self.directory / config.LOGIN_STATE_FILE).exists())
+        self.import_proxy()
+        self.assertNotIn('forced_login_method', self.document())
+        self.assertEqual(self.document()['model_provider'], config.PROVIDER)
+        config.switch_codex_login(self.directory, 'oauth', backup=False)
+        self.assertEqual(self.document()['forced_login_method'], 'chatgpt')
+        self.assertEqual(self.document()['model'], 'official-model')
+        self.assertEqual(self.auth.read_bytes(), b'{"tokens":{"refresh_token":"fixture-oauth"}}')
+
     def test_switch_does_not_require_auth_file_or_change_the_credential_store(self):
         self.auth.unlink()
         self.import_proxy()

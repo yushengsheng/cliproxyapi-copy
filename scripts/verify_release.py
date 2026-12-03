@@ -16,8 +16,6 @@ import types
 from pathlib import PurePosixPath
 import zipfile
 
-from PyInstaller.archive.readers import CArchiveReader
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from cliproxy_config import VERSION
@@ -28,6 +26,13 @@ def fingerprint(code):
     return (code.co_code, code.co_names, code.co_varnames, code.co_argcount, code.co_posonlyargcount,
             code.co_kwonlyargcount, code.co_flags, code.co_freevars, code.co_cellvars, code.co_exceptiontable,
             tuple(fingerprint(value) if isinstance(value, types.CodeType) else value for value in code.co_consts))
+
+
+def verify_runtime_modules(modules):
+    for module in modules:
+        if (module.split(".", 1)[0] in ("PyInstaller", "setuptools")
+                or module == "webview.__pyinstaller" or module.startswith("webview.__pyinstaller.")):
+            raise RuntimeError("交付包混入仅用于构建的模块：" + module)
 
 
 def verify_browser(binary: Path, directory: Path):
@@ -78,6 +83,8 @@ def verify_browser(binary: Path, directory: Path):
 
 
 def main():
+    from PyInstaller.archive.readers import CArchiveReader
+
     if sys.stdout is not None:
         sys.stdout.reconfigure(encoding="utf-8")
     archives = list((ROOT / "dist").glob(f"*-{VERSION}.zip"))
@@ -132,6 +139,7 @@ def main():
                 compile((ROOT / "launch.py").read_bytes(), str(ROOT / "launch.py"), "exec", dont_inherit=True)):
             raise RuntimeError("交付包的启动入口与源码不一致。")
         pyz = reader.open_embedded_archive(next(name for name in reader.toc if name.endswith(".pyz")))
+        verify_runtime_modules(pyz.toc)
         for path in (ROOT / "cliproxy_config").glob("*.py"):
             if path.name == "__main__.py":
                 continue
@@ -153,7 +161,7 @@ def main():
             if runtime.get(name) != "ok":
                 raise RuntimeError("交付程序自检未完成：" + name)
         verify_browser(binary, directory)
-        report.update(source_match="ok", browser_capture="ok", runtime=runtime)
+        report.update(source_match="ok", runtime_modules="ok", browser_capture="ok", runtime=runtime)
     output = archive.with_suffix(".check.json")
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False))

@@ -1,4 +1,4 @@
 """Browser-sourced CLIProxyAPI configuration for local agents."""
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 

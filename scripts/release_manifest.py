@@ -42,6 +42,7 @@ def prepare_release(directory: Path, root: Path = ROOT, run_url: str = "") -> st
                  and report.get("sha256") == digest and report.get("archive_crc") == "ok"
                  and report.get("private_files") == "none" and report.get("licenses") == "ok"
                  and report.get("source_match") == "ok" and report.get("browser_capture") == "ok"
+                 and report.get("runtime_modules") == "ok"
                  and runtime.get("version") == VERSION and runtime.get("frozen") is True
                  and runtime.get("platform") == system and arch == architecture
                  and all(runtime.get(key) == "ok" for key in ("crypto", "migration", "credential_helper", "agents", "layout")))

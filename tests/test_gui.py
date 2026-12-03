@@ -1,15 +1,263 @@
 from pathlib import Path
 import tempfile
 import time
+from types import MethodType, SimpleNamespace
 import unittest
 from unittest import mock
 
 from cliproxy_config.agents import AGENTS
 from cliproxy_config.crypto import ConfigError, decrypt, encrypt
 from cliproxy_config.gateway import Gateway, make_connection
-from cliproxy_config.gui import App
+from cliproxy_config.gui import App, main
 from test_config import PASSWORD
 from model_fixtures import model_row
+
+
+class ModelTreeProjectionTests(unittest.TestCase):
+    class Variable:
+        def __init__(self, value=''):
+            self.value = value
+
+        def get(self):
+            return self.value
+
+        def set(self, value):
+            self.value = value
+
+    class Tree:
+        def __init__(self):
+            self.rows = {}
+            self.visible = ()
+            self.focused = ''
+            self.highlighted = ()
+            self.calls = []
+            self.scroll = .25
+            self.focus_reads = 0
+            self.selection_reads = 0
+
+        def insert(self, parent, position, *, iid, **options):
+            self.calls.append(('insert', iid))
+            if iid in self.rows:
+                raise AssertionError('Duplicate model row')
+            self.rows[iid] = options
+            self.visible += (iid,)
+
+        def delete(self, *items):
+            self.calls.append(('delete', items))
+            for item in items:
+                del self.rows[item]
+            self.visible = tuple(item for item in self.visible if item not in items)
+            self.highlighted = tuple(item for item in self.highlighted if item not in items)
+            if self.focused in items:
+                self.focused = ''
+
+        def item(self, item, **options):
+            self.calls.append(('item', item))
+            self.rows[item].update(options)
+
+        def set_children(self, parent, *items):
+            self.calls.append(('set_children', items))
+            if any(item not in self.rows for item in items):
+                raise AssertionError('Unknown visible model row')
+            self.visible = items
+
+        def focus(self, item=None):
+            if item is not None:
+                self.focused = item
+            else:
+                self.focus_reads += 1
+            return self.focused
+
+        def selection(self):
+            self.selection_reads += 1
+            return self.highlighted
+
+        def selection_remove(self, *items):
+            self.highlighted = tuple(item for item in self.highlighted if item not in items)
+
+        def selection_set(self, item):
+            self.highlighted = (item,)
+
+        def exists(self, item):
+            return item in self.rows
+
+        def focus_set(self):
+            pass
+
+        def yview(self):
+            return (self.scroll, 1.0)
+
+        def yview_moveto(self, position):
+            self.scroll = position
+
+    def setUp(self):
+        from cliproxy_config.model_selection import ModelSelection
+        rows = tuple({'id': f'model-{index}', 'owned_by': 'even-owner' if index % 2 == 0 else 'odd-owner'}
+                     for index in range(12))
+        selection = ModelSelection()
+        selection.use_gateway(Gateway('https://fixture.invalid/v1', ('fixture-key',), rows))
+        self.app = SimpleNamespace(selection=selection, search=self.Variable(), tree=self.Tree(),
+            count=self.Variable(), model=self.Variable(), defaults=mock.Mock(), empty=mock.Mock(),
+            busy=False, _clear_preview=mock.Mock(), keys=mock.Mock(), key_choice=self.Variable(),
+            _tree_models=None, _tree_search=(), _tree_visible=(), _tree_tags={},
+            _tree_selected=set(), _tree_query=None)
+        for name in ('_render_models', '_selection_changed', '_toggle', '_toggle_keyboard',
+                     '_select_all', '_source_changed'):
+            setattr(self.app, name, MethodType(getattr(App, name), self.app))
+
+    def assert_no_rebuild(self):
+        self.assertFalse(any(name in ('insert', 'delete') for name, _ in self.app.tree.calls))
+
+    def test_first_visible_rows_are_already_in_order_without_resetting_the_projection(self):
+        self.app.search.set('not-found')
+        self.app._render_models()
+        self.app.search.set('even-owner')
+        self.app._render_models()
+        expected = tuple(str(index) for index in range(0, 12, 2))
+        self.assertEqual(self.app.tree.visible, expected)
+        self.assertEqual(self.app.tree.calls, [('insert', item) for item in expected])
+        self.assertEqual(self.app.tree.focus_reads, 0)
+        self.assertEqual(self.app.tree.selection_reads, 0)
+        self.app.tree.calls.clear()
+        self.app.search.set('')
+        self.app._render_models()
+        self.assertIn(('set_children', tuple(str(index) for index in range(12))), self.app.tree.calls)
+
+    def test_one_toggle_updates_one_row_and_preserves_order_scroll_and_default(self):
+        self.app._render_models()
+        self.app.tree.calls.clear()
+        self.app._toggle('8')
+        self.assertEqual(self.app.tree.calls, [('item', '8')])
+        self.assertEqual(self.app.tree.rows['8']['values'][0], '☑')
+        self.assertEqual(self.app.tree.rows['8']['tags'], ('checked',))
+        self.assertEqual(self.app.tree.visible, tuple(str(index) for index in range(12)))
+        self.assertEqual(self.app.tree.scroll, .25)
+        self.assertEqual(self.app.model.get(), 'model-8')
+        self.assertEqual(self.app.tree.focus(), '8')
+
+    def test_search_reuses_rows_preserves_checks_and_clears_hidden_keyboard_focus(self):
+        self.app._render_models()
+        self.app._toggle('3')
+        self.app.tree.calls.clear()
+        self.app.search.set('even-owner')
+        self.app._render_models()
+        self.assert_no_rebuild()
+        self.assertEqual(self.app.tree.visible, tuple(str(index) for index in range(0, 12, 2)))
+        self.assertEqual(self.app.tree.focus(), '')
+        self.assertEqual(self.app.tree.selection(), ())
+        self.app._toggle_keyboard(None)
+        self.assertEqual(self.app.selection.selected, {'model-3'})
+        for position, item in enumerate(self.app.tree.visible):
+            self.assertEqual(self.app.tree.rows[item]['tags'], ('odd' if position % 2 else 'even',))
+        self.app.search.set('')
+        self.app._render_models()
+        self.assert_no_rebuild()
+        self.assertEqual(self.app.tree.rows['3']['values'][0], '☑')
+        self.assertEqual(self.app.model.get(), 'model-3')
+
+    def test_select_all_under_filter_updates_hidden_rows_and_keeps_full_choices(self):
+        self.app._render_models()
+        self.app.search.set('even-owner')
+        self.app._render_models()
+        self.app._select_all(True)
+        self.assertEqual(len(self.app.selection.selected), 12)
+        self.assertEqual(self.app.defaults.tk.call.call_args.args,
+                         (self.app.defaults._w, 'configure', '-values', self.app.selection.choices))
+        self.assertTrue(all(row['values'][0] == '☑' for row in self.app.tree.rows.values()))
+        self.app._select_all(False)
+        self.app.search.set('')
+        self.app._render_models()
+        for position, item in enumerate(self.app.tree.visible):
+            self.assertEqual(self.app.tree.rows[item]['values'][0], '☐')
+            self.assertEqual(self.app.tree.rows[item]['tags'], ('odd' if position % 2 else 'even',))
+        self.assertEqual(self.app.model.get(), '')
+
+    def test_filtered_source_creates_rows_on_demand_and_cleans_detached_rows(self):
+        self.app.search.set('model-1')
+        self.app._render_models()
+        self.assertEqual(set(self.app.tree.rows), {'1', '10', '11'})
+        self.app.search.set('')
+        self.app._render_models()
+        self.assertEqual(len(self.app.tree.rows), 12)
+        self.app.search.set('even-owner')
+        self.app._render_models()
+        self.app._source_changed()
+        self.assertEqual(self.app.tree.rows, {})
+        self.assertEqual(self.app.tree.visible, ())
+        for index in range(20):
+            rows = ({'id': f'replacement-{index}', 'owned_by': 'even-owner'},)
+            self.app.selection.use_gateway(Gateway('https://fixture.invalid/v1', ('fixture-key',), rows))
+            self.app._render_models()
+            self.assertEqual(self.app.tree.rows['0']['values'][1], f'replacement-{index}')
+            self.assertEqual(set(self.app.tree.rows), {'0'})
+
+    def test_equivalent_search_does_not_change_tree_projection(self):
+        self.app._render_models()
+        self.app.search.set(' EVEN-OWNER ')
+        self.app._render_models()
+        self.app.tree.calls.clear()
+        self.app.search.set('even-owner')
+        self.app._render_models()
+        self.assertEqual(self.app.tree.calls, [])
+
+    def test_default_choices_use_native_tcl_lists_for_special_model_names(self):
+        import tkinter
+        tcl = tkinter.Tcl()
+        tcl.eval('proc fixture_combo {operation option values} {set ::fixture_choices $values}')
+        self.app.defaults = SimpleNamespace(tk=tcl, _w='fixture_combo')
+        names = ('model with spaces', 'model{braces}', r'model\backslash', '模型中文',
+                 'model"quote', '[set ::unexpected 1]')
+        rows = tuple({'id': name, 'owned_by': 'fixture'} for name in names)
+        self.app.selection.use_gateway(Gateway('https://fixture.invalid/v1', ('fixture-key',), rows))
+        self.app._render_models()
+        self.app._select_all(True)
+        self.assertEqual(tcl.splitlist(tcl.getvar('fixture_choices')), names)
+        self.assertEqual(tcl.eval('info exists ::unexpected'), '0')
+        self.app._toggle('2')
+        self.assertEqual(tcl.splitlist(tcl.getvar('fixture_choices')), names[:2] + names[3:])
+
+
+class DesktopErrorHandlingTests(unittest.TestCase):
+    def test_cli_self_check_uses_disposable_preferences(self):
+        import io
+        with mock.patch('sys.argv', ['launch.py', '--self-check']), \
+             mock.patch('cliproxy_config.gui.App') as create, \
+             mock.patch('cliproxy_config.self_check.run_self_check', return_value={'status': 'ok'}), \
+             mock.patch('sys.stdout', new_callable=io.StringIO):
+            main()
+        preferences = create.call_args.kwargs['preferences_path']
+        self.assertEqual(preferences.name, 'preferences.json')
+        self.assertFalse(preferences.parent.exists())
+        create.return_value.withdraw.assert_called_once()
+        create.return_value.destroy.assert_called_once()
+        create.return_value.mainloop.assert_not_called()
+
+    def test_unreadable_configuration_is_reported_before_preview_or_import(self):
+        for method, preparation in ((App._preview, 'preview_agent'),
+                                    (App._apply, 'prepare_agent_import')):
+            with self.subTest(operation=method.__name__):
+                app = mock.Mock(busy=False, result_window=None)
+                app._agent_id.return_value = 'codex'
+                app._target.return_value = Path(tempfile.gettempdir()) / 'fixture-client'
+                with mock.patch('cliproxy_config.gui.' + preparation,
+                                side_effect=PermissionError('private fixture detail')):
+                    method(app)
+                app._error.assert_called_once_with('无法读取目标软件配置，请检查目录权限和文件状态。')
+                app._password.assert_not_called()
+                app._backup_location.assert_not_called()
+                app._run.assert_not_called()
+                self.assertFalse(app.busy)
+
+    def test_invalid_saved_directory_falls_back_to_home(self):
+        app = mock.Mock(preferences={'export_directory': 'fixture-directory'})
+        home = Path(tempfile.gettempdir()) / 'fixture-home'
+        for failure in (OSError('unavailable'), RuntimeError('unknown home'), ValueError('invalid')):
+            with self.subTest(error=type(failure).__name__), \
+                 mock.patch('cliproxy_config.gui.Path.home', return_value=home), \
+                 mock.patch('cliproxy_config.gui.Path.expanduser', side_effect=failure):
+                self.assertEqual(App._initial_directory(app, 'export'), str(home))
+        with mock.patch('cliproxy_config.gui.Path.is_dir', side_effect=OSError('unavailable')):
+            self.assertEqual(App._initial_directory(app, 'export'), str(Path.home()))
 
 
 class DesktopFlowTests(unittest.TestCase):
@@ -45,14 +293,14 @@ class DesktopFlowTests(unittest.TestCase):
     def test_reads_all_models_then_only_exports_checked_models(self):
         self.fetch()
         self.assertEqual(len(self.app.tree.get_children()), 2)
-        self.assertFalse(self.app.selected)
+        self.assertFalse(self.app.selection.selected)
         self.app._toggle('1')
         self.assertEqual(self.app.model.get(), 'claude-second')
         self.app.search.set('claude-first')
-        self.assertEqual(self.app.selected, {'claude-second'})
+        self.assertEqual(self.app.selection.selected, {'claude-second'})
         self.assertEqual([r['slug'] for r in self.app._payload()['catalog']['models']], ['claude-second'])
         self.app._select_all(True)
-        self.assertEqual(self.app.selected, {'claude-first', 'claude-second'})
+        self.assertEqual(self.app.selection.selected, {'claude-first', 'claude-second'})
         self.app._toggle('1')
         self.assertEqual(self.app.model.get(), 'claude-first')
         self.app.password.set(PASSWORD)
@@ -70,13 +318,13 @@ class DesktopFlowTests(unittest.TestCase):
         self.app._select_all(True)
         self.app.browser.set('Chrome')
         self.assertFalse(hasattr(self.app, 'profile'))
-        self.assertIsNone(self.app.gateway)
-        self.assertFalse(self.app.selected)
+        self.assertIsNone(self.app.selection.gateway)
+        self.assertFalse(self.app.selection.selected)
         self.fetch()
         with mock.patch('cliproxy_config.gui.read_browser', side_effect=ConfigError('fixture')):
             self.app._fetch()
             self.complete()
-        self.assertIsNone(self.app.gateway)
+        self.assertIsNone(self.app.selection.gateway)
         self.assertEqual(self.app.key_choice.get(), '')
         self.assertFalse(self.app.keys.cget('values'))
 
@@ -116,13 +364,28 @@ class DesktopFlowTests(unittest.TestCase):
         self.app._preview()
         self.assertNotIn('fixture-key', self.app.preview.get('1.0', 'end'))
         self.app._source_changed()
-        self.assertIsNone(self.app.imported_payload)
+        self.assertIsNone(self.app.selection.imported_payload)
         self.error.assert_not_called()
 
     def test_default_window_fits_all_controls(self):
         self.app.update_idletasks()
         self.assertLessEqual(self.app.winfo_reqheight(), self.app.minsize()[1])
         self.assertLessEqual(self.app.winfo_reqwidth(), self.app.minsize()[0])
+
+    def test_default_combo_values_and_keyboard_indices_are_current_for_special_names(self):
+        names = ('model with spaces', 'model{braces}', r'model\backslash', '模型中文', 'model"quote')
+        self.app.selection.use_gateway(Gateway('https://fixture.invalid/v1', ('fixture-key',),
+                                              tuple(model_row(name) for name in names)))
+        self.app._select_all(True)
+        self.assertEqual(self.app.defaults.cget('values'), names)
+        for index, name in enumerate(names):
+            self.app.defaults.current(index)
+            self.assertEqual(self.app.model.get(), name)
+            self.assertEqual(self.app.selection.default_model, name)
+        self.app._toggle('2')
+        self.assertEqual(self.app.defaults.cget('values'), names[:2] + names[3:])
+        self.app.defaults.current(2)
+        self.assertEqual(self.app.model.get(), names[3])
 
 class CodexLoginFlowTests(unittest.TestCase):
     setUp = DesktopFlowTests.setUp
@@ -142,7 +405,7 @@ class CodexLoginFlowTests(unittest.TestCase):
         from cliproxy_config.config import FILES, PROVIDER, atomic_write
         directory = self.prepare()
         atomic_write(directory / 'auth.json', b'{"tokens":"keep-oauth"}')
-        self.assertIsNone(self.app.gateway)
+        self.assertIsNone(self.app.selection.gateway)
         self.app.backup_enabled.set(False)
         with mock.patch.object(self.app, '_payload', side_effect=AssertionError('no model request')), \
              mock.patch.object(self.app, '_password', side_effect=AssertionError('no encryption')), \
@@ -229,7 +492,7 @@ class UnifiedDesktopFlowTests(unittest.TestCase):
         self.app._select_all(False)
         self.app._drop_files(SimpleNamespace(data=self.app.tk.call('list',str(source))))
         self.complete()
-        self.assertEqual(self.app.selected,{'claude-first','claude-second'})
+        self.assertEqual(self.app.selection.selected,{'claude-first','claude-second'})
         self.assertEqual(self.app._payload(),payload)
         self.error.assert_not_called()
 
@@ -338,6 +601,55 @@ class CompatibleImportFlowTests(unittest.TestCase):
     complete = DesktopFlowTests.complete
     fetch = DesktopFlowTests.fetch
 
+    def test_cross_vendor_route_keeps_true_name_through_preview_import_and_probe(self):
+        import json
+        from cliproxy_config.agents import CLAUDE_PROFILE
+        native = 'gpt-desktop-fixture'
+        route = 'claude-fable-5-dd-' + native[::-1]
+        self.gateway = Gateway(self.gateway.base_url, self.gateway.keys,
+                               (model_row(native, claude_model_id=route),))
+        self.fetch()
+        self.app._select_all(True)
+        self.app.agent.set(AGENTS['claude'].label)
+        target = self.root / 'cross-vendor-client'
+        self.app.directory.set(str(target))
+        self.app.backup_enabled.set(False)
+        self.app._preview()
+        preview = self.app.preview.get('1.0', 'end')
+        self.assertIn(native, preview)
+        self.assertNotIn('fixture-key', preview)
+        self.app._apply()
+        self.complete()
+        self.assertEqual(self.app.model.get(), native)
+        self.assertEqual(self.app.last_import_plan.accepted, (native,))
+        profile = json.loads((target / CLAUDE_PROFILE).read_bytes())
+        self.assertEqual(profile['inferenceModels'][0]['name'], route)
+        self.assertEqual(profile['inferenceModels'][0]['labelOverride'], native)
+        with mock.patch('cliproxy_config.gui.test_model', return_value='已实测') as probe:
+            self.app._test()
+            self.complete()
+        self.assertEqual(probe.call_args.args[0]['model'], native)
+        self.assertEqual(probe.call_args.args[1], 'messages')
+        self.assertEqual(probe.call_args.kwargs, {'agent': 'claude'})
+        self.assertEqual(self.app.selection.payload()['catalog']['models'][0]['claude_model_id'], route)
+        self.error.assert_not_called()
+
+    def test_invalid_existing_configuration_is_rejected_before_backup_dialogs(self):
+        self.fetch()
+        self.app._select_all(True)
+        self.app.agent.set(AGENTS['claude-code'].label)
+        target = self.root / 'invalid-existing-client'
+        target.mkdir()
+        original = b'{broken'
+        (target / 'settings.json').write_bytes(original)
+        self.app.directory.set(str(target))
+        with mock.patch.object(self.app, '_password', side_effect=AssertionError('validate first')), \
+             mock.patch.object(self.app, '_backup_location', side_effect=AssertionError('validate first')):
+            self.app._apply()
+        self.assertFalse(self.app.busy)
+        self.assertEqual((target / 'settings.json').read_bytes(), original)
+        self.error.assert_called_once()
+
     def mixed_selection(self):
         rows = (model_row('gpt-image-fixture'), model_row('gpt-vision', input_modalities=['text', 'image']),
                 model_row('claude-vision'), model_row('text-embedding-fixture'))
@@ -352,7 +664,7 @@ class CompatibleImportFlowTests(unittest.TestCase):
         from cliproxy_config.agents import CLAUDE_PROFILE
         from cliproxy_config.crypto import decode_document
         self.mixed_selection()
-        selected = set(self.app.selected)
+        selected = set(self.app.selection.selected)
         self.app._preview()
         preview = self.app.preview.get('1.0', 'end')
         self.assertIn('可导入 1 个，跳过 3 个', preview)
@@ -365,14 +677,14 @@ class CompatibleImportFlowTests(unittest.TestCase):
             self.complete()
         self.assertEqual(self.app.last_import_outcome, 'success')
         self.assertEqual(self.app.model.get(), 'claude-vision')
-        self.assertEqual(self.app.selected, selected)
+        self.assertEqual(self.app.selection.selected, selected)
         records = {values[0]: values[1:] for item in self.app.result_tree.get_children()
                    for values in [self.app.result_tree.item(item, 'values')]}
         self.assertEqual(records['claude-vision'][0], '已导入')
         self.assertIn('未进行联网调用', records['claude-vision'][1])
         self.assertEqual(records['gpt-image-fixture'][0], '已跳过')
         self.assertIn('Images API', records['gpt-image-fixture'][1])
-        self.assertIn('仅接受 Claude', records['gpt-vision'][1])
+        self.assertIn('缺少 Claude 桌面兼容路由', records['gpt-vision'][1])
         self.assertIn('向量', records['text-embedding-fixture'][1])
         self.assertIn('已改用 claude-vision', self.app.result_summary.get())
         profile = json.loads((self.root / 'claude-client' / CLAUDE_PROFILE).read_bytes())
@@ -397,7 +709,7 @@ class CompatibleImportFlowTests(unittest.TestCase):
         self.app.directory.set(str(target))
         with mock.patch.object(self.app, '_password', side_effect=AssertionError('no password')), \
              mock.patch.object(self.app, '_backup_location', side_effect=AssertionError('no backup')), \
-             mock.patch('cliproxy_config.gui.apply_agent', side_effect=AssertionError('no writes')), \
+             mock.patch('cliproxy_config.gui.commit_agent_import', side_effect=AssertionError('no writes')), \
              mock.patch('cliproxy_config.gui.test_model', side_effect=AssertionError('no paid request')):
             self.app._apply()
             self.app._test()
@@ -438,7 +750,7 @@ class CompatibleImportFlowTests(unittest.TestCase):
     def test_write_failure_reports_no_success_and_does_not_change_default(self):
         self.mixed_selection()
         self.app.backup_enabled.set(False)
-        with mock.patch('cliproxy_config.gui.apply_agent', side_effect=ConfigError('模拟写入失败')):
+        with mock.patch('cliproxy_config.gui.commit_agent_import', side_effect=ConfigError('模拟写入失败')):
             self.app._apply()
             self.complete()
         self.assertEqual(self.app.last_import_outcome, 'failed')
@@ -575,7 +887,7 @@ class PermissionFreeBrowserTests(unittest.TestCase):
         self.assertEqual(reader.call_args_list,[mock.call('https://fixture.invalid','Chrome'),
                                                mock.call('https://fixture.invalid','内置登录窗口')])
         self.assertEqual(self.app.browser.get(),'内置登录窗口')
-        self.assertIs(self.app.gateway,self.gateway)
+        self.assertIs(self.app.selection.gateway,self.gateway)
         self.assertEqual(len(self.app.tree.get_children()),2)
         self.assertEqual(json.loads((self.root/'preferences.json').read_text(encoding='utf-8'))['browser'],'内置登录窗口')
         self.error.assert_not_called()
@@ -587,7 +899,7 @@ class PermissionFreeBrowserTests(unittest.TestCase):
             with self.subTest(message=message),mock.patch('cliproxy_config.gui.read_browser',side_effect=ConfigError(message)) as reader:
                 self.app._fetch();self.complete()
                 reader.assert_called_once_with('https://fixture.invalid','Brave')
-                self.assertIsNone(self.app.gateway)
+                self.assertIsNone(self.app.selection.gateway)
 
     def test_builtin_failure_does_not_retry_or_switch_to_external_browser(self):
         from cliproxy_config.browser import BrowserUnavailable

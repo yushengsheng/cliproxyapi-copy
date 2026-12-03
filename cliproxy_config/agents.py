@@ -1,7 +1,7 @@
 """Small native configuration adapters sharing one encrypted transaction mechanism."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import hashlib
 from io import StringIO
 import json
@@ -9,15 +9,17 @@ import os
 from pathlib import Path
 import plistlib
 import sys
+from types import MappingProxyType
 
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from .client import configuration_directory
 from .config import (CODEX_FILES, MAX_LOCAL_BYTES, _backup_states, _commit, _snapshot,
-                     read_bytes, render_codex_import, restore_backup, validate_connection)
+                     needs_codex_recovery, read_bytes, render_codex_import, validate_connection)
 from .crypto import ConfigError, decode_document
 from .model_support import ImportPlan, plan_import, plan_summary
+from .claude_models import model_entry
 
 CLAUDE_PROFILE_ID = "f1250c21-45c7-4b32-90fb-131f25cab970"
 CLAUDE_PROFILE = "configLibrary/" + CLAUDE_PROFILE_ID + ".json"
@@ -28,6 +30,24 @@ class Agent:
     label: str
     files: tuple[str, ...]
     protocol: str
+
+
+@dataclass(frozen=True)
+class PreparedImport:
+    agent: str
+    directory: Path
+    plan: ImportPlan
+    before: dict = field(repr=False)
+    desired: dict = field(repr=False)
+    recovered: bool = False
+
+
+@dataclass(frozen=True)
+class PreparedRestore:
+    agent: str
+    directory: Path
+    before: dict = field(repr=False)
+    desired: dict = field(repr=False)
 
 
 AGENTS = {
@@ -153,7 +173,10 @@ def prepare_import(agent: str, payload: dict) -> ImportPlan:
 
 
 def render_agent(agent: str, before: dict, payload: dict, directory: Path) -> dict[str, bytes]:
-    plan = prepare_import(agent, payload)
+    return _render_agent(agent, before, prepare_import(agent, payload), directory)
+
+
+def _render_agent(agent: str, before: dict, plan: ImportPlan, directory: Path) -> dict[str, bytes]:
     if plan.payload is None:
         raise ConfigError("没有可导入的模型，未修改任何配置。\n" + plan_summary(plan))
     payload = plan.payload
@@ -207,10 +230,9 @@ def render_agent(agent: str, before: dict, payload: dict, directory: Path) -> di
             meta["appliedId"] = CLAUDE_PROFILE_ID
             ordered = sorted(rows, key=lambda row: row["slug"] != model)
             document.update({"inferenceProvider": "gateway", "inferenceCredentialKind": "static",
-                "inferenceGatewayBaseUrl": base[:-len("/v1")], "inferenceGatewayApiKey": key,
+                "inferenceGatewayBaseUrl": base.rstrip("/")[:-len("/v1")], "inferenceGatewayApiKey": key,
                 "inferenceGatewayAuthScheme": "bearer", "modelDiscoveryEnabled": False,
-                "inferenceModels": [{"name": row["slug"], "supports1m": row.get("context_window", 0) >= 1000000}
-                                    for row in ordered],
+                "inferenceModels": [model_entry(row) for row in ordered],
                 "alwaysStartWithDefaultModel": True, "chatTabEnabled": True,
                 "isClaudeCodeForDesktopEnabled": True})
             root = _json(original("claude_desktop_config.json"))
@@ -224,7 +246,7 @@ def render_agent(agent: str, before: dict, payload: dict, directory: Path) -> di
                    ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")):
                 raise ConfigError("Claude Code 已启用云平台专用线路，请先关闭该线路后再导入。")
             env.pop("ANTHROPIC_API_KEY", None)
-            env.update({"ANTHROPIC_BASE_URL": base[:-len("/v1")], "ANTHROPIC_AUTH_TOKEN": key,
+            env.update({"ANTHROPIC_BASE_URL": base.rstrip("/")[:-len("/v1")], "ANTHROPIC_AUTH_TOKEN": key,
                         "ANTHROPIC_MODEL": model})
             env.pop("ANTHROPIC_SMALL_FAST_MODEL", None)
             for family in ("OPUS", "SONNET", "HAIKU", "FABLE"):
@@ -292,36 +314,69 @@ def render_agent(agent: str, before: dict, payload: dict, directory: Path) -> di
             yaml.dump(document, output)
             return {"config.yaml": output.getvalue().encode("utf-8")}
         raise ConfigError("不支持的 Agent。")
-    except (ValueError, TypeError, UnicodeError, YAMLError):
+    except (ValueError, TypeError, UnicodeError, YAMLError, RecursionError):
         raise ConfigError("目标软件的配置格式错误，未覆盖任何文件。请先修复原配置。") from None
 
 
-def apply_agent(agent: str, directory: Path, payload: dict, password: str | None = None,
-                *, backup=True, backup_path: Path | None = None) -> Path | None:
-    directory = directory.expanduser().absolute()
+def _frozen_states(states: dict) -> dict:
+    return MappingProxyType({name: MappingProxyType(dict(row)) if row is not None else None
+                             for name, row in states.items()})
+
+
+def _check_import_policy(agent: str, directory: Path) -> None:
     if agent == "claude" and directory == default_directory("claude"):
         _check_desktop_policy()
-    files = AGENTS[agent].files
-    before = _snapshot(directory, files)
-    rendered = render_agent(agent, before, payload, directory)
+
+
+def prepare_agent_import(agent: str, directory: Path, payload: dict) -> PreparedImport:
+    """Read and validate an import without writing or requesting backup details."""
+    plan = prepare_import(agent, payload)
+    directory = directory.expanduser().absolute()
+    if plan.payload is None:
+        return PreparedImport(agent, directory, plan, _frozen_states({}), _frozen_states({}))
+    _check_import_policy(agent, directory)
+    before = _snapshot(directory, AGENTS[agent].files)
+    rendered = _render_agent(agent, before, plan, directory)
     if any(len(value) > MAX_LOCAL_BYTES for value in rendered.values()):
         raise ConfigError("生成的配置文件过大。")
     desired = {name: before[name] if before[name] and before[name]["data"] == value
                else {"data": value, "mode": 0o600} for name, value in rendered.items()}
-    return _commit(directory, before, desired, password, files, agent, backup=backup, backup_path=backup_path)
+    original = before.get(AGENTS["codex"].files[0]) if agent == "codex" else None
+    recovered = agent == "codex" and needs_codex_recovery(original["data"] if original else None)
+    return PreparedImport(agent, directory, plan, _frozen_states(before), _frozen_states(desired), recovered)
 
 
-def restore_agent(agent: str, directory: Path, content: bytes, password: str | None = None,
-                  *, backup_path: Path | None = None) -> Path:
+def commit_agent_import(prepared: PreparedImport, password: str | None = None,
+                        *, backup=True, backup_path: Path | None = None) -> Path | None:
+    if prepared.plan.payload is None:
+        raise ConfigError("没有可导入的模型，未修改任何配置。\n" + plan_summary(prepared.plan))
+    _check_import_policy(prepared.agent, prepared.directory)
+    return _commit(prepared.directory, prepared.before, prepared.desired, password,
+                   AGENTS[prepared.agent].files, prepared.agent, backup=backup, backup_path=backup_path)
+
+
+def apply_agent(agent: str, directory: Path, payload: dict, password: str | None = None,
+                *, backup=True, backup_path: Path | None = None) -> Path | None:
+    return commit_agent_import(prepare_agent_import(agent, directory, payload), password,
+                               backup=backup, backup_path=backup_path)
+
+
+def prepare_agent_restore(agent: str, directory: Path, content: bytes,
+                          password: str | None = None) -> PreparedRestore:
+    """Resolve backup ownership and native formats before an undo destination is chosen."""
+    if agent not in AGENTS:
+        raise ConfigError("不支持的 Agent。")
     directory = directory.expanduser().absolute()
-    if agent == "codex":
-        return restore_backup(directory, content, password, backup_path=backup_path)
     payload = decode_document(content, password)
     # Before desktop support, the "claude" adapter generated CLI settings backups.
     if (agent == "claude-code" and payload.get("agent") == "claude"
             and isinstance(payload.get("files"), dict) and set(payload["files"]) == {"settings.json"}):
         payload["agent"] = "claude-code"
-    if payload.pop("agent", None) != agent or payload.pop("directory", None) != str(directory):
+    expected_agent = payload.pop("agent", "codex")
+    original_directory = payload.pop("directory", None)
+    if agent == "codex" and original_directory != str(directory):
+        raise ConfigError("恢复备份只能应用于生成它的原配置目录。跨电脑请使用导出的线路配置。")
+    if expected_agent != agent or original_directory != str(directory):
         raise ConfigError("该备份不属于当前软件或配置目录。")
     files = AGENTS[agent].files
     desired = _backup_states(payload, files)
@@ -329,18 +384,30 @@ def restore_agent(agent: str, directory: Path, content: bytes, password: str | N
         for name, row in desired.items():
             if row is None:
                 continue
-            if name.endswith(".json"):
+            if name.endswith(".json") and agent != "codex":
                 _json(row["data"])
             elif name.endswith(".yaml"):
                 value = YAML(typ="safe").load(row["data"].decode("utf-8"))
                 if value is not None and not isinstance(value, dict):
                     raise ValueError()
-    except (ValueError, TypeError, UnicodeError, YAMLError):
+    except (ValueError, TypeError, UnicodeError, YAMLError, RecursionError):
         raise ConfigError("备份中的目标软件配置格式错误，未覆盖任何文件。") from None
     before = _snapshot(directory, files)
     if agent == "pi":
         desired = _restore_pi(before, desired)
-    return _commit(directory, before, desired, password, files, agent, backup_path=backup_path)
+    return PreparedRestore(agent, directory, _frozen_states(before), _frozen_states(desired))
+
+
+def commit_agent_restore(prepared: PreparedRestore, password: str | None = None,
+                         *, backup_path: Path | None = None) -> Path:
+    return _commit(prepared.directory, prepared.before, prepared.desired, password,
+                   AGENTS[prepared.agent].files, prepared.agent, backup_path=backup_path)
+
+
+def restore_agent(agent: str, directory: Path, content: bytes, password: str | None = None,
+                  *, backup_path: Path | None = None) -> Path:
+    return commit_agent_restore(prepare_agent_restore(agent, directory, content, password), password,
+                                backup_path=backup_path)
 
 
 def _restore_pi(before: dict, backup: dict) -> dict:
@@ -397,7 +464,7 @@ def _restore_pi(before: dict, backup: dict) -> dict:
                 result[name] = before[name]
             else:
                 result[name] = {"data": _encode(current), "mode": 0o600}
-    except (ValueError, TypeError, UnicodeError):
+    except (ValueError, TypeError, UnicodeError, RecursionError):
         raise ConfigError("pi 的当前配置或备份格式错误，未覆盖任何文件。") from None
     return result
 
@@ -433,13 +500,20 @@ def _check_desktop_policy():
                 raise ConfigError("无法读取 Claude 桌面版的组织策略，请检查权限。") from None
 
 
-def preview_agent(agent: str, directory: Path, payload: dict) -> str:
-    plan = prepare_import(agent, payload)
+def preview_agent(agent: str, directory: Path, payload: dict,
+                  *, prepared: PreparedImport | None = None) -> str:
+    prepared = prepared or prepare_agent_import(agent, directory, payload)
+    if prepared.agent != agent or prepared.directory != directory.expanduser().absolute():
+        raise ConfigError("预览与已准备的目标不一致，请重新预览。")
+    plan = prepared.plan
     summary = plan_summary(plan)
     if plan.payload is None:
         return "没有可导入的模型，不会修改任何配置。\n" + summary
     summary += "\n拟导入：" + "、".join(plan.accepted) + "\n仅预览配置，未进行联网调用测试。"
-    masked = dict(plan.payload, api_key="<由后台获取的客户端密钥>")
-    rendered = render_agent(agent, {}, masked, directory)
-    parts = [str(directory / name) + "\n" + value.decode("utf-8") for name, value in rendered.items()]
+    # The real snapshot is validated above but may contain unrelated OAuth,
+    # MCP arguments or custom headers. Preview only our rendered settings.
+    masked_plan = replace(plan, payload=dict(plan.payload, api_key="<密钥已隐藏>"))
+    rendered = _render_agent(agent, {}, masked_plan, prepared.directory)
+    parts = [str(prepared.directory / name) + "\n" + content.decode("utf-8")
+             for name, content in rendered.items()]
     return summary + "\n\n" + "\n\n".join(parts)

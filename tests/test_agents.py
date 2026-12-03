@@ -10,7 +10,8 @@ from ruamel.yaml import YAML
 
 from cliproxy_config import config
 from cliproxy_config.agents import (AGENTS, PI_PROVIDER, _siyuan_secret, apply_agent, default_directory,
-                                   preview_agent, render_agent, restore_agent)
+                                   commit_agent_import, commit_agent_restore, prepare_agent_import,
+                                   prepare_agent_restore, preview_agent, render_agent, restore_agent)
 from cliproxy_config.crypto import ConfigError, decrypt
 from cliproxy_config.gateway import make_connection
 from test_config import PASSWORD
@@ -100,6 +101,21 @@ class AgentAdapterTests(unittest.TestCase):
         result = render_agent('pi', {}, payload(key), self.root)
         self.assertEqual(json.loads(result['auth.json'])[PI_PROVIDER]['key'], key)
         self.assertNotIn('apiKey', json.loads(result['models.json'])['providers'][PI_PROVIDER])
+
+    def test_anthropic_gateway_root_preserves_subpaths_and_handles_trailing_slashes(self):
+        from cliproxy_config.agents import CLAUDE_PROFILE
+        for suffix in ('', '/', '///'):
+            connection = payload()
+            connection['base_url'] = 'https://fixture.invalid/proxy/v1' + suffix
+            for agent in ('claude', 'claude-code'):
+                with self.subTest(agent=agent, suffix=suffix):
+                    rendered = render_agent(agent, {}, connection, self.root)
+                    if agent == 'claude':
+                        base = json.loads(rendered[CLAUDE_PROFILE])['inferenceGatewayBaseUrl']
+                    else:
+                        base = json.loads(rendered['settings.json'])['env']['ANTHROPIC_BASE_URL']
+                    self.assertEqual(base, 'https://fixture.invalid/proxy')
+            self.assertEqual(connection['base_url'], 'https://fixture.invalid/proxy/v1' + suffix)
 
     def test_siyuan_import_preserves_other_providers_and_updates_legacy_openai_fields(self):
         original = {"kernelVersion": "fixture", "ai": {
@@ -291,6 +307,122 @@ class AgentAdapterTests(unittest.TestCase):
                 apply_agent(agent, self.root / agent, bad, PASSWORD)
             self.assertFalse((self.root / agent).exists())
 
+    def test_preview_masks_before_json_escaping_or_siyuan_encoding(self):
+        secret = 'fixture-quote"and-backslash\\secret'
+        for agent in AGENTS:
+            with self.subTest(agent=agent):
+                text = preview_agent(agent, self.root / agent, payload(secret))
+                self.assertNotIn(secret, text)
+                self.assertNotIn(json.dumps(secret)[1:-1], text)
+                self.assertNotIn(_siyuan_secret(secret), text)
+
+    def test_prepared_import_validates_existing_files_without_writing_or_replanning(self):
+        directory = self.root / 'prepared-claude-code'
+        config.atomic_write(directory / 'settings.json',
+                            b'{"permissions":{"allow":["Read"]},"env":{"OTHER_API_KEY":"existing-secret"}}')
+        before = config._snapshot(directory, AGENTS['claude-code'].files)
+        prepared = prepare_agent_import('claude-code', directory, payload())
+        self.assertEqual(config._snapshot(directory, AGENTS['claude-code'].files), before)
+        self.assertFalse((directory / 'cliproxy-config-backups').exists())
+        with mock.patch('cliproxy_config.agents.prepare_import', side_effect=AssertionError('already prepared')):
+            preview = preview_agent('claude-code', directory, payload(), prepared=prepared)
+            commit_agent_import(prepared, backup=False)
+        self.assertNotIn('permissions', preview)
+        self.assertNotIn('existing-secret', preview)
+        self.assertNotIn('fixture-secret', preview)
+        document = json.loads((directory / 'settings.json').read_bytes())
+        self.assertEqual(document['env']['OTHER_API_KEY'], 'existing-secret')
+        self.assertEqual(document['env']['ANTHROPIC_AUTH_TOKEN'], 'fixture-secret')
+
+    def test_preview_excludes_unrelated_oauth_and_arbitrary_mcp_arguments(self):
+        directory = self.root / 'private-pi'
+        config.atomic_write(directory / 'auth.json', json.dumps({'other-provider': {
+            'type': 'oauth', 'access': 'old-access-fixture', 'refresh': 'old-refresh-fixture'}}).encode())
+        preview = preview_agent('pi', directory, payload())
+        self.assertNotIn('old-access-fixture', preview)
+        self.assertNotIn('old-refresh-fixture', preview)
+        desktop = self.root / 'private-desktop'
+        config.atomic_write(desktop / 'claude_desktop_config.json', json.dumps({'mcpServers': {
+            'other': {'command': 'fixture', 'args': ['arbitrary-private-value']}}}).encode())
+        preview = preview_agent('claude', desktop, payload())
+        self.assertNotIn('arbitrary-private-value', preview)
+        self.assertIn('arbitrary-private-value', json.loads((desktop / 'claude_desktop_config.json').read_bytes())['mcpServers']['other']['args'])
+
+    def test_import_preparation_reports_bad_native_config_before_any_backup(self):
+        directory = self.root / 'bad-prepared'
+        config.atomic_write(directory / 'settings.json', b'[broken')
+        before = config._snapshot(directory, AGENTS['claude-code'].files)
+        with self.assertRaises(ConfigError):
+            prepare_agent_import('claude-code', directory, payload())
+        self.assertEqual(config._snapshot(directory, AGENTS['claude-code'].files), before)
+        self.assertFalse((directory / 'cliproxy-config-backups').exists())
+
+    def test_deeply_nested_native_config_is_rejected_without_writes(self):
+        directory = self.root / 'nested-native'
+        content = ('{"nested":' + '[' * 10000 + '0' + ']' * 10000 + '}').encode()
+        config.atomic_write(directory / 'settings.json', content)
+        with self.assertRaisesRegex(ConfigError, '配置格式错误'):
+            prepare_agent_import('claude-code', directory, payload())
+        self.assertEqual((directory / 'settings.json').read_bytes(), content)
+        self.assertFalse((directory / 'cliproxy-config-backups').exists())
+
+    def test_empty_import_preparation_never_reads_the_target(self):
+        bad = make_connection('https://fixture.invalid/v1', 'key',
+                              [model_row('gpt-image-test')], 'gpt-image-test')
+        with mock.patch('cliproxy_config.agents._snapshot', side_effect=AssertionError('no target read')):
+            prepared = prepare_agent_import('claude', self.root / 'unneeded', bad)
+        self.assertIsNone(prepared.plan.payload)
+        self.assertFalse(prepared.desired)
+        self.assertFalse(prepared.directory.exists())
+
+    def test_codex_repair_is_only_applied_when_the_preparation_is_committed(self):
+        directory = self.root / 'prepared-codex'
+        original = b'broken TOML ['
+        config.atomic_write(directory / 'config.toml', original)
+        prepared = prepare_agent_import('codex', directory, payload())
+        self.assertTrue(prepared.recovered)
+        self.assertEqual((directory / 'config.toml').read_bytes(), original)
+        self.assertFalse((directory / 'cliproxy-config-backups').exists())
+        commit_agent_import(prepared, backup=False)
+        self.assertIn(b'claude-fixture-two', (directory / 'config.toml').read_bytes())
+
+    def test_prepared_import_does_not_overwrite_changes_made_during_a_dialog(self):
+        directory = self.root / 'prepared-concurrent'
+        prepared = prepare_agent_import('claude-code', directory, payload())
+        concurrent = b'{"permissions":{"allow":["Read"]},"changed":"while choosing backup"}'
+        config.atomic_write(directory / 'settings.json', concurrent)
+        with self.assertRaisesRegex(ConfigError, '其他程序修改'):
+            commit_agent_import(prepared, backup=False)
+        self.assertEqual((directory / 'settings.json').read_bytes(), concurrent)
+
+    def test_prepared_restore_waits_for_commit_and_preserves_concurrent_edits(self):
+        directory = self.root / 'prepared-restore'
+        original = b'{"permissions":{"allow":["Read"]}}'
+        config.atomic_write(directory / 'settings.json', original)
+        backup = apply_agent('claude-code', directory, payload(), PASSWORD)
+        before = config._snapshot(directory, AGENTS['claude-code'].files)
+        prepared = prepare_agent_restore('claude-code', directory, backup.read_bytes(), PASSWORD)
+        self.assertEqual(config._snapshot(directory, AGENTS['claude-code'].files), before)
+        concurrent = b'{"changed":"while choosing undo backup"}'
+        config.atomic_write(directory / 'settings.json', concurrent)
+        undo = self.root / 'undo.cproxybackup'
+        with self.assertRaisesRegex(ConfigError, '其他程序修改'):
+            commit_agent_restore(prepared, PASSWORD, backup_path=undo)
+        self.assertEqual((directory / 'settings.json').read_bytes(), concurrent)
+        current = prepare_agent_restore('claude-code', directory, backup.read_bytes(), PASSWORD)
+        commit_agent_restore(current, PASSWORD, backup_path=undo)
+        self.assertEqual((directory / 'settings.json').read_bytes(), original)
+
+    def test_desktop_policy_is_rechecked_when_a_prepared_import_is_committed(self):
+        directory = self.root / 'policy-after-dialog'
+        with mock.patch('cliproxy_config.agents.default_directory', return_value=directory), \
+             mock.patch('cliproxy_config.agents._check_desktop_policy',
+                        side_effect=[None, ConfigError('组织策略已更新')]):
+            prepared = prepare_agent_import('claude', directory, payload())
+            with self.assertRaisesRegex(ConfigError, '组织策略'):
+                commit_agent_import(prepared, backup=False)
+        self.assertFalse(directory.exists())
+
     def test_bad_config_and_wrong_backup_password_never_write(self):
         for agent in ('claude-code', 'pi', 'hermes', 'siyuan'):
             directory = self.root / agent
@@ -466,9 +598,9 @@ class BackupOptionsTests(unittest.TestCase):
         apply_agent('claude',directory,payload(),backup=False)
         self.assertEqual(len(json.loads((directory/'configLibrary/_meta.json').read_bytes())['entries']),2)
 
-    def test_desktop_rejects_non_claude_models_and_remote_configuration(self):
+    def test_desktop_rejects_missing_compatibility_routes_and_remote_configuration(self):
         mixed=make_connection('https://fixture.invalid/v1','key',[model_row('gpt-fixture')],'gpt-fixture')
-        with self.assertRaisesRegex(ConfigError,'仅接受 Claude'):
+        with self.assertRaisesRegex(ConfigError,'兼容路由'):
             apply_agent('claude',self.root/'desktop',mixed,backup=False)
         directory=self.root/'managed-desktop'
         config.atomic_write(directory/'configLibrary/_meta.json',b'{"hybridPointer":"https://managed.invalid/config"}')
@@ -476,6 +608,30 @@ class BackupOptionsTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError,'托管配置'):
             apply_agent('claude',directory,payload(),backup=False)
         self.assertEqual(config._snapshot(directory,AGENTS['claude'].files),before)
+
+    def test_desktop_compatibility_route_keeps_the_real_label_and_selected_default(self):
+        from cliproxy_config.agents import CLAUDE_PROFILE
+        native = 'gpt-cross'
+        route = 'claude-fable-5-dd-' + native[::-1]
+        rows = [model_row('claude-fixture'), model_row(native, 'openai', context=1000000, claude_model_id=route)]
+        connection = make_connection('https://fixture.invalid/v1', 'key', rows, native)
+        directory = self.root / 'cross-desktop'
+        prepared = prepare_agent_import('claude', directory, connection)
+        self.assertEqual(prepared.plan.default_model, native)
+        self.assertEqual(prepared.plan.accepted, ('claude-fixture', native))
+        commit_agent_import(prepared, backup=False)
+        models = json.loads((directory / CLAUDE_PROFILE).read_bytes())['inferenceModels']
+        self.assertEqual(models[0]['name'], route)
+        self.assertEqual(models[0]['labelOverride'], native)
+        self.assertTrue(models[0]['supports1m'])
+        self.assertTrue(models[0]['prefer1m'])
+        self.assertEqual(len(models), 2)
+        self.assertEqual(len({row['name'] for row in models}), 2)
+        self.assertEqual(models[1]['name'], 'claude-fixture')
+        self.assertNotIn('prefer1m', models[1])
+        self.assertNotIn('labelOverride', models[1])
+        self.assertEqual(connection['model'], native)
+        self.assertEqual([row['slug'] for row in connection['catalog']['models']], ['claude-fixture', native])
 
     def test_legacy_claude_cli_backups_can_still_be_restored(self):
         from cliproxy_config.crypto import encode_document,decode_document

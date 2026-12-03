@@ -2,7 +2,7 @@
 
 轻量的原生桌面配置工具：从管理网页登录获取客户端密钥及模型，或导入已有模型节点，勾选后配置 GPT / Codex、Claude 桌面版、pi、Hermes 或思源笔记。保留 Claude Code 命令行适配，和桌面版分开选择。
 
-当前版本 **0.2.2**。原生安装包由 GitHub 托管的各平台干净环境构建，下载见 [GitHub Releases](https://github.com/yushengsheng/cliproxyapi-copy/releases/latest)。本地审核记录见 [RELEASE_AUDIT.md](RELEASE_AUDIT.md)，最终构建结果以 GitHub Actions 为准。根目录 `.app` 是源码启动器，使用本项目 `.venv`；修改源码后关闭配置助手并重新打开即可，无需重新打包。
+当前版本 **0.2.4**。原生安装包由 GitHub 托管的各平台干净环境构建，下载见 [GitHub Releases](https://github.com/yushengsheng/cliproxyapi-copy/releases/latest)。本地审核记录见 [RELEASE_AUDIT.md](RELEASE_AUDIT.md)，最终构建结果以 GitHub Actions 为准。根目录 `.app` 是源码启动器，使用本项目 `.venv`；修改源码后关闭配置助手并重新打开即可，无需重新打包。
 
 界面与导入、预览、结果弹窗共用同一套样式，最小窗口为 960×720。耗时操作显示进度并暂时禁用相关按钮，完成或失败后恢复。
 
@@ -32,6 +32,8 @@ py -3.11 -m venv .venv
 
 - `CLIProxyAPI 配置助手.app`、`start_clipproxyapi.vbs`、`launch.py`：当前本地程序入口。
 - `cliproxy_config/`：界面、网页登录、模型适配、节点加密和配置备份恢复。
+- `cliproxy_config/model_selection.py`：管理模型来源、勾选、默认模型及节点选项；`claude_models.py`：集中处理 Claude 桌面兼容路由与真实模型名称的映射。
+- `cliproxy_config/agents.py`：各软件的配置适配；导入和恢复先准备并校验，再统一提交，界面取消时不写目标配置，提交沿用并发检查与失败回滚。
 - `scripts/local_app.py`：创建源码启动器；`scripts/build.py` 和 `scripts/verify_release.py`：当前原生包的构建与校验工具。
 - `tests/`：当前功能的自动化测试；`third_party_licenses/`：第三方许可。
 - `.venv/`：当前程序使用的本地运行环境，需保留。
@@ -77,6 +79,12 @@ Codex 一键导入前会检查现有 `config.toml`。发现顶层 profile、关�
 
 macOS 也可在唯一的浏览器下拉框中选择 Brave 或 Chrome，直接读取该浏览器中已登录的对应后台标签页；没有对应标签页时打开后台。系统可能要求允许浏览器自动化，并需在浏览器「视图 → 开发者」开启「允许来自 Apple 事件的 JavaScript」。读取受限时自动转到内置窗口，无需手动修改授权设置。旧版保存的 Brave / Chrome 选择会在首次打开新版时默认切换为内置窗口；之后仍可主动选择外部浏览器。已移除「浏览器配置」输入框。
 
+登录读取是全部目标客户端共用的入口：兼容旧明文、`enc::v1::` 和 `enc::v2::`，以及直接保存或包在 `state` 内的登录数据。v2 不依赖 User-Agent；后台稍后恢复或更新登录状态时，现有窗口会重新读取，无需关闭重开。未知或损坏的保存格式不猜解、不改写，继续以同源 fetch / XHR 响应捕获作为后备；管理凭据始终留在网页内。
+
+配置请求有 10 秒超时，连续使用同一认证和接口版本时最多尝试 3 轮；仅连接错误、429 和服务端临时错误按间隔重试，登录失效和权限拒绝不会无限重试，网页新认证也不会被未变化的旧缓存覆盖。窗口标题和取消后的提示会区分登录失效、保存格式不兼容、网络问题及后台接口异常，不要求用户对所有失败反复重新登录。关闭窗口仍取消获取，不修改浏览器登录、客户端 OAuth 或任何目标配置。
+
+此兼容改动对 GPT / Codex、Claude 桌面版、Claude Code、pi、Hermes 和思源笔记统一生效，不改变各自使用的接口或模型 ID 规则。项目根目录源码启动器直接使用本地源码；旧的独立安装包不会因修改源码自行更新，必须使用包含该修复的重新构建版本。
+
 Windows 的网页登录使用内置窗口，需要系统 WebView2 Runtime；原生 Windows 包须在 Windows 验证。Linux 源码运行需要系统 WebKitGTK 或 pywebview 支持的 Qt 后端。本次真实网页登录窗口验证在 macOS 完成。
 
 偏好保存在 `~/.config/cliproxyapi-config/preferences.json`，包含后台地址、浏览器、加密选项及保存路径，不保存 API 密钥或密码。内置浏览器使用系统 WebView 的会话存储；支持自定义存储路径的平台使用同目录 `browser-data/`，macOS WebKit 使用系统管理的 WebKit 存储。会话数据应像其他浏览器的用户数据一样妥善保管。
@@ -106,9 +114,17 @@ Windows 的网页登录使用内置窗口，需要系统 WebView2 Runtime；原�
 
 桌面端和命令行的配置入口不同。桌面端不会因为写入 `~/.claude/settings.json` 就切换网关。现在写入 `Claude-3p/configLibrary/` 下本工具独立的配置，更新 `_meta.json` 的 `appliedId`，并设置第三方模式。其他配置库条目、MCP 和普通设置保留。
 
-适配依据本机 **Claude 3.6556.2** 的配置读取机制及官方第三方网关文档；开启 Chat 和 Code，默认模型放在所选模型列表首位，关闭自动发现以保持勾选范围。桌面端**只接受 Claude 模型，最多 200 个**，不接受 GPT / Gemini 等模型。远程托管配置或组织网关策略可能优先于本地配置，检测到时停止写入并说明原因。
+开启 Chat 和 Code，默认模型放在所选模型列表首位，关闭自动发现以保持勾选范围，**最多导入 200 个模型**。除 Claude 模型外，也支持服务端提供兼容路由的 GPT、Gemini 等对话模型。已核对 **Claude 6.28899.6、7.37095.0** 的路由名称校验，程序复用 CLIProxyAPI 自带的兼容别名，不增加本地代理；配置助手和 Claude 模型列表继续显示真实模型名称。远程托管配置或组织网关策略可能优先于本地配置，检测到时停止写入并说明原因。
 
-这是桌面端原生第三方模式，会使用独立于 claude.ai 登录模式的界面和会话；不迁移或删除原聊天历史。是否能成功对话取决于服务端 Anthropic Messages 接口、模型、上游授权及额度。已完成临时目录配置与恢复验证，未以用户真实线路完成 Chat / Code 的联网对话验收。
+支持 1M 上下文的模型使用桌面端原生 `prefer1m` 选项，每个型号保留一个菜单入口，不再同时列出普通版和同名 `1M` 版；真实模型 ID 和 1M 能力均保留，其他客户端不受影响。当前运行中的桌面端可能仍持有之前的列表，完全退出并重新打开后才会加载更新的配置；程序不会强制结束正在运行的会话。
+
+点击「获取全部模型」时，程序同时获取服务端的 Claude 兼容目录，将匹配到的路由作为 `claude_model_id` 随模型节点保存，真实模型 ID 保持不变。旧节点缺少其他厂商模型的兼容路由时，请从后台重新获取模型；服务端未提供可用别名时会跳过并说明原因。预览、桌面配置和「实测默认模型」共用同一条路由规则，其他软件继续使用真实模型 ID。
+
+这是桌面端原生第三方模式，会使用独立于 claude.ai 登录模式的界面和会话；不迁移或删除原聊天历史。是否能成功对话取决于服务端 Anthropic Messages 接口、模型路由、上游授权及额度。配置导入与目录获取成功不等于真实模型推理可用。
+
+实测和配置读取按固定类别报告错误，不回显私有响应正文。`429 RESOURCE_EXHAUSTED` 可能涉及额度、限速或上游请求限制，需要结合服务端诊断判断；`auth_unavailable` 表示上游授权暂不可用。配置助手不自动修改服务端路由、调度、账号或请求替换规则。
+
+更新模型列表时重新获取目录并导入；导入前先结束目标软件中正在运行的任务。已有会话可能保留旧配置，应重开客户端并新建会话验证。
 
 ### 模型能力
 
@@ -119,7 +135,7 @@ Windows 的网页登录使用内置窗口，需要系统 WebView2 Runtime；原�
 | 目标软件 | 可写入的主对话模型 | 自动跳过 |
 | --- | --- | --- |
 | GPT / Codex | Responses 对话模型，保留真实上下文、思考与视觉能力 | 缺少可靠原生能力目录、旧版 32K 空思考目录或接口不匹配 |
-| Claude 桌面版 | Claude 模型路由，使用 Anthropic Messages | 其他厂商模型、接口不匹配及超过 200 个的部分；优先保留兼容的默认模型 |
+| Claude 桌面版 | 原生 Claude 模型，以及有服务端兼容路由的其他厂商对话模型，使用 Anthropic Messages | 缺少兼容路由、接口不匹配及超过 200 个的部分；优先保留兼容的默认模型 |
 | Claude Code 命令行 | 可通过 Anthropic Messages 调用的对话模型 | 明确不支持 Messages 的模型 |
 | pi | 可通过 Responses 调用的对话模型，保留提供的视觉输入、上下文与思考能力 | 明确不支持 Responses 的模型 |
 | Hermes | 可通过 Chat Completions 调用的对话模型 | 明确不支持 Chat Completions 的模型 |
@@ -150,6 +166,16 @@ pi 恢复仅撤回本工具来源的模型、API 凭据和相关默认选择，�
 
 ## 本地验证
 
+登录保存格式及捕获脚本的快速回归可在默认沙箱内离线执行，不启动 WebView、不读取真实登录存储、不连接后台：
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p 'test_browser_capture.py' -v
+```
+
+此项使用 Node.js 的隔离 JavaScript 上下文执行生产捕获脚本，浏览器接口均为测试替身；未安装 Node.js 时明确跳过，不增加程序运行依赖，发行构建会先检查 Node.js，避免悄悄跳过这组回归。覆盖明文、v1 / v2、User-Agent 差异、登录延迟恢复、未知格式的 fetch / XHR 后备、超时和有界重试、旧认证竞态、同源及响应重定向限制、异常输入、子路径及版本回退；还验证三种登录格式到全部六种客户端临时配置的完整流程。它不代替真实桌面集成验证。
+
+完整回归与程序自检如下。真实 GUI / WebKit 项需要桌面资源；若受限，应核对具体失败资源，不因单个 WebView 异常自动将其他检查改成沙箱外运行。
+
 ```sh
 .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python launch.py --self-check
@@ -161,3 +187,9 @@ pi 恢复仅撤回本工具来源的模型、API 凭据和相关默认选择，�
 本机已安装 pi 时，额外通过其真实 RPC 接口验证模型加载、指定模型切换和循环切换，并加载同名来源扩展验证共存；覆盖 OAuth 与 API 模型共存、原默认及思考偏好、有限和无限切换范围、重复导入。测试阻断网络，不发送对话。未安装 pi 时该项跳过，不影响配置和备份测试。
 
 相关官方文档：[Claude 桌面第三方网关](https://claude.com/docs/third-party/claude-desktop/gateway)、[桌面配置项](https://claude.com/docs/third-party/claude-desktop/configuration)、[Claude Code 网关](https://code.claude.com/docs/en/llm-gateway-connect)、[Codex 自定义提供商](https://learn.chatgpt.com/docs/config-file/config-advanced)、[pi 自定义模型](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md)、[Hermes 提供商](https://hermes-agent.nousresearch.com/docs/integrations/providers)。
+
+## 开发验证
+
+运行 `.venv/bin/python -m unittest discover -s tests -v` 执行回归；桌面与 WebView 用例需要可用的图形环境，本地模拟服务器测试不调用真实模型服务。原生构建另需 `requirements-build.txt`。
+
+运行 `.venv/bin/python scripts/benchmark.py --models 2048 --samples 21 --output benchmark.json` 测量真实 Tk 交互。它使用合成模型和临时偏好，不读写真实客户端配置、不联网；输出中位耗时、p95 与显示投影的 Python 内存。`--source` 可指定待比较的独立源码目录；系统字体和文件缓存会影响启动数据，应交错重复测量。当前优化记录及限制见 [RELEASE_AUDIT.md](RELEASE_AUDIT.md)。

@@ -10,4 +10,4 @@ dist/
 *.spec
 *.cproxy
 *.cproxybackup
-
+/.local-release/

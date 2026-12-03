@@ -1,7 +1,9 @@
 from copy import deepcopy
+from io import BytesIO
 import json
 import unittest
 from unittest import mock
+import urllib.error
 
 from cliproxy_config.crypto import ConfigError
 from cliproxy_config.gateway import (_NoRedirect, _request, fetch_models, make_connection, management_url, read_browser, test_model)
@@ -54,11 +56,11 @@ class BrowserGatewayTests(unittest.TestCase):
         rows = [model_row('b', 'provider'), model_row('a', 'provider')]
         listing = [{k: row[k] for k in ('id', 'owned_by')} for row in rows]
         with mock.patch('cliproxy_config.gateway._request', side_effect=[
-                {'data': listing}, {'models': [r['codex'] for r in rows]}]) as request:
+                {'data': listing}, {'models': [r['codex'] for r in rows]}, {'data': []}]) as request:
             fetched = fetch_models('https://fixture.invalid/v1', 'key')
             self.assertEqual([r['id'] for r in fetched], ['a', 'b'])
             self.assertEqual(fetched[0]['codex'], rows[1]['codex'])
-            self.assertEqual(request.call_args.args[2], '/models?client_version=0.153.0')
+            self.assertEqual(request.call_args_list[1].args[2], '/models?client_version=0.153.0')
         payload = make_connection('https://fixture.invalid/v1', 'key', [rows[0]], 'b')
         self.assertEqual([r['slug'] for r in payload['catalog']['models']], ['b'])
         with self.assertRaises(ConfigError):
@@ -68,7 +70,7 @@ class BrowserGatewayTests(unittest.TestCase):
         payload['catalog']['models'][0]['context_window'] = 1
         self.assertEqual(rows[0]['codex']['context_window'], 272000)
 
-    def test_claude_header_is_only_sent_for_messages_and_discovery_keeps_all_families(self):
+    def test_claude_discovery_keeps_native_ids_and_requests_aliases_separately(self):
         fixtures = [model_row('gpt-fixture', 'openai'), model_row('gemini-fixture', 'antigravity'),
                     model_row('claude-fixture', 'anthropic')]
         native_rows = [{k: row[k] for k in ('id', 'owned_by')} for row in fixtures]
@@ -78,7 +80,8 @@ class BrowserGatewayTests(unittest.TestCase):
             # Reproduce the gateway behavior that caused the regression: its model
             # listing changes IDs when the Anthropic protocol header is present.
             rows = native_rows if not request.has_header('Anthropic-version') else [
-                {'id': 'claude-renamed-' + row['id'], 'owned_by': row['owned_by']} for row in native_rows]
+                {'id': row['id'] if row['id'].startswith('claude-') else 'claude-fable-5-dd-' + row['id'][::-1],
+                 'owned_by': row['owned_by']} for row in native_rows]
             response = mock.MagicMock()
             body = {'models': [row['codex'] for row in fixtures]} if 'client_version=' in request.full_url else {'data': rows}
             response.__enter__.return_value.read.return_value = json.dumps(body).encode()
@@ -88,11 +91,13 @@ class BrowserGatewayTests(unittest.TestCase):
         with mock.patch('cliproxy_config.gateway.urllib.request.build_opener', return_value=opener):
             rows = fetch_models('https://fixture.invalid/v1', 'key')
             self.assertEqual({row['id'] for row in rows}, {row['id'] for row in native_rows})
+            self.assertEqual(next(r for r in rows if r['id'] == 'gpt-fixture')['claude_model_id'],
+                             'claude-fable-5-dd-erutxif-tpg')
             for path in ('/responses', '/chat/completions', '/messages'):
                 _request('https://fixture.invalid/v1', 'key', path, {'model': 'fixture'})
         self.assertFalse(requests[0].has_header('Content-type'))
         self.assertEqual([request.get_header('Anthropic-version') for request in requests],
-                         [None, None, None, None, '2023-06-01'])
+                         [None, None, '2023-06-01', None, None, '2023-06-01'])
         self.assertTrue(all(request.get_header('Authorization') == 'Bearer key' for request in requests))
 
     def test_real_probe_requires_completed_response_not_merely_model_listing(self):
@@ -100,10 +105,43 @@ class BrowserGatewayTests(unittest.TestCase):
         with mock.patch('cliproxy_config.gateway._request', return_value={'status': 'incomplete', 'output': []}):
             with self.assertRaises(ConfigError):
                 test_model(payload, 'responses')
-        with mock.patch('cliproxy_config.gateway._request', return_value={'status': 'completed', 'output': [{'type': 'message'}]}) as request:
+        response = {'status': 'completed', 'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': 'OK'}]}]}
+        with mock.patch('cliproxy_config.gateway._request', return_value=response) as request:
             payload['model_settings']['model_reasoning_effort'] = 'none'
             self.assertIn('调用成功', test_model(payload, 'responses'))
             self.assertEqual(request.call_args.args[3]['reasoning'], {'effort': 'medium'})
+
+    def test_desktop_probe_and_portable_nodes_use_the_discovered_route(self):
+        model = model_row('gpt-fixture')
+        model['claude_model_id'] = 'claude-fable-5-dd-erutxif-tpg'
+        payload = make_connection('https://fixture.invalid/v1', 'key', [model], model['id'])
+        self.assertEqual(payload['catalog']['models'][0]['claude_model_id'], model['claude_model_id'])
+        response = {'type': 'message', 'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': 'OK'}]}
+        with mock.patch('cliproxy_config.gateway._request', return_value=response) as request:
+            self.assertIn('gpt-fixture', test_model(payload, 'messages', agent='claude'))
+            self.assertEqual(request.call_args.args[3]['model'], model['claude_model_id'])
+            test_model(payload, 'messages', agent='claude-code')
+            self.assertEqual(request.call_args.args[3]['model'], 'gpt-fixture')
+
+    def test_optional_desktop_discovery_cannot_block_other_clients(self):
+        for response in ({'data': {}}, {'data': [{'id': 'claude-fixture'}, {'id': 'claude-fixture'}]},
+                         ConfigError('连接失败'), ConfigError('HTTP 503')):
+            with self.subTest(response_type=type(response).__name__), mock.patch('cliproxy_config.gateway._request', side_effect=[
+                    {'data': [{'id': 'gpt-fixture'}]}, {}, response]):
+                self.assertEqual(fetch_models('https://fixture.invalid/v1', 'key'), ({'id': 'gpt-fixture', 'owned_by': 'unknown'},))
+
+    def test_probe_rejects_empty_reasoning_only_or_truncated_responses(self):
+        payload = make_connection('https://fixture.invalid/v1', 'key', [model_row('model')], 'model')
+        cases = [('messages', {'type': 'message', 'stop_reason': 'max_tokens', 'content': [{'type': 'thinking', 'thinking': '...'}]}),
+                 ('messages', {'type': 'message', 'stop_reason': 'end_turn', 'content': 'OK'}),
+                 ('messages', {'type': 'message', 'stop_reason': 'max_tokens', 'content': [{'type': 'text', 'text': 'O'}]}),
+                 ('responses', {'status': 'completed', 'output': [{'type': 'reasoning'}]}),
+                 ('chat', {'choices': [{}]}),
+                 ('chat', {'choices': [{'finish_reason': 'length', 'message': {'content': 'O'}}]})]
+        for protocol, response in cases:
+            with self.subTest(protocol=protocol, response=response), mock.patch('cliproxy_config.gateway._request', return_value=response):
+                with self.assertRaisesRegex(ConfigError, '未完成或无效'):
+                    test_model(payload, protocol)
 
     def test_server_catalog_keeps_context_reasoning_and_tool_protocols(self):
         fixtures = [
@@ -136,7 +174,7 @@ class BrowserGatewayTests(unittest.TestCase):
                'output_modalities': ['image'], 'supported_in_api': False, 'private_backend_field': 'must not migrate'}
         for catalog in ({}, {'data': []}, {'models': []}):
             with self.subTest(catalog=catalog), mock.patch('cliproxy_config.gateway._request',
-                    side_effect=[{'data': [row]}, catalog]):
+                    side_effect=[{'data': [row]}, catalog, {'data': []}]):
                 models = fetch_models('https://fixture.invalid/v1', 'key')
                 payload = make_connection('https://fixture.invalid/v1', 'key', models, row['id'], require_capabilities=False)
                 portable = payload['catalog']['models'][0]
@@ -158,6 +196,95 @@ class BrowserGatewayTests(unittest.TestCase):
             opener.open.side_effect = urllib.error.HTTPError('https://fixture.invalid', 401, 'denied', {}, None)
             with self.assertRaisesRegex(ConfigError, 'HTTP 401'):
                 _request('https://fixture.invalid/v1', 'key', '/models?client_version=0.153.0', allow_not_found=True)
+
+    def test_public_probe_reports_429_without_assuming_the_cause_or_echoing_private_data(self):
+        payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                                  [model_row('claude-fixture')], 'claude-fixture')
+        private = 'fixture-private-message-and-account'
+        for status, detail, expected in (
+            (429, {'status': 'RESOURCE_EXHAUSTED'}, 'RESOURCE_EXHAUSTED'),
+            (429, {'code': 'auth_unavailable'}, '上游授权暂不可用'),
+            (503, {'type': 'auth_unavailable'}, '上游授权暂不可用'),
+            (429, {'type': 'unrecognized-private-type'}, '请求内容'),
+        ):
+            with self.subTest(status=status, detail=detail):
+                body = json.dumps({'error': {**detail, 'message': private,
+                    'url': 'https://private-fixture.invalid', 'api_key': 'fixture-key'}}).encode()
+                error = urllib.error.HTTPError('https://private-fixture.invalid', status, private,
+                    {'Retry-After': '17', 'X-Private': private}, BytesIO(body))
+                opener = mock.Mock()
+                opener.open.side_effect = error
+                with mock.patch('cliproxy_config.gateway.urllib.request.build_opener', return_value=opener), \
+                     self.assertRaises(ConfigError) as raised:
+                    test_model(payload, 'messages', agent='claude')
+                message = str(raised.exception)
+                self.assertIn(expected, message)
+                self.assertIn('17 秒后重试', message)
+                self.assertNotIn(private, message)
+                self.assertNotIn('private-fixture.invalid', message)
+                self.assertNotIn('fixture-key', message)
+                self.assertNotIn('unrecognized-private-type', message)
+                if status == 429 and 'auth_unavailable' not in detail.values():
+                    self.assertIn('额度、限速或请求内容', message)
+                    self.assertIn('需检查服务端', message)
+
+    def test_retry_diagnostics_only_display_bounded_integer_seconds(self):
+        payload = make_connection('https://fixture.invalid/v1', 'key',
+                                  [model_row('claude-fixture')], 'claude-fixture')
+        for headers, retry, expected in (({}, 23, '23 秒后重试'),
+                                          ({'Retry-After': 'fixture-private'}, -1, None),
+                                          ({'Retry-After': '999999999'}, True, None),
+                                          ({'Retry-After': '1.5'}, 86401, None)):
+            with self.subTest(headers=headers, retry=retry):
+                error = urllib.error.HTTPError('https://fixture.invalid', 429, 'failure', headers,
+                    BytesIO(json.dumps({'error': {'retry_after_seconds': retry}}).encode()))
+                opener = mock.Mock()
+                opener.open.side_effect = error
+                with mock.patch('cliproxy_config.gateway.urllib.request.build_opener', return_value=opener), \
+                     self.assertRaises(ConfigError) as raised:
+                    test_model(payload, 'messages')
+                message = str(raised.exception)
+                if expected:
+                    self.assertIn(expected, message)
+                else:
+                    self.assertNotIn('秒后重试', message)
+                self.assertNotIn('fixture-private', message)
+
+    def test_oversized_or_invalid_error_bodies_keep_existing_status_hints(self):
+        payload = make_connection('https://fixture.invalid/v1', 'key',
+                                  [model_row('claude-fixture')], 'claude-fixture')
+        for status, body, expected in ((401, b'{broken', '客户端密钥无效'),
+                                      (403, b'[]', '没有访问权限'),
+                                      (404, b'', '接口或所选模型不存在'),
+                                      (503, b'X' * 20000, '上游授权不可用')):
+            with self.subTest(status=status):
+                source = BytesIO(body)
+                source.read = mock.Mock(wraps=source.read)
+                error = urllib.error.HTTPError('https://fixture.invalid', status, 'failure', {}, source)
+                opener = mock.Mock()
+                opener.open.side_effect = error
+                with mock.patch('cliproxy_config.gateway.urllib.request.build_opener', return_value=opener), \
+                     self.assertRaisesRegex(ConfigError, expected):
+                    test_model(payload, 'messages')
+                source.read.assert_called_once_with(16385)
+                self.assertTrue(source.closed)
+
+    def test_optional_missing_catalog_closes_the_error_response(self):
+        source = BytesIO(b'not found')
+        error = urllib.error.HTTPError('https://fixture.invalid', 404, 'failure', {}, source)
+        opener = mock.Mock()
+        opener.open.side_effect = error
+        with mock.patch('cliproxy_config.gateway.urllib.request.build_opener', return_value=opener):
+            self.assertEqual(_request('https://fixture.invalid/v1', 'key', '/models', allow_not_found=True), {})
+        self.assertTrue(source.closed)
+
+    def test_deeply_nested_server_json_reports_a_safe_connection_error(self):
+        opener = mock.MagicMock()
+        response = opener.open.return_value.__enter__.return_value
+        response.read.return_value = b'{"data":' + b'[' * 10000 + b'0' + b']' * 10000 + b'}'
+        with mock.patch('cliproxy_config.gateway.urllib.request.build_opener', return_value=opener), \
+             self.assertRaisesRegex(ConfigError, '连接失败'):
+            _request('https://fixture.invalid/v1', 'key', '/models')
 
     def test_invalid_server_capabilities_are_rejected(self):
         for changes in ({'context_window': True}, {'context_window': 0},

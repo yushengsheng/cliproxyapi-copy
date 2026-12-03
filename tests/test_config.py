@@ -230,6 +230,26 @@ class ConfigurationTests(unittest.TestCase):
                 apply_agent("codex", self.directory, payload, PASSWORD)
             self.assertFalse(self.directory.exists())
 
+    def test_malformed_unicode_and_nested_catalogs_are_rejected_before_writing(self):
+        for modify in (lambda p: p.update(api_key='fixture-\ud800'),
+                       lambda p: p.update(model='fixture-\ud800'),
+                       lambda p: p['catalog']['models'][0].update(description='fixture-\ud800'),
+                       lambda p: p['model_settings'].update(model_verbosity='\ud800')):
+            payload = copy.deepcopy(self.payload)
+            modify(payload)
+            with self.assertRaises(ConfigError):
+                apply_agent('codex', self.directory, payload, backup=False)
+            self.assertFalse(self.directory.exists())
+        for depth in (600, 10000):
+            payload = copy.deepcopy(self.payload)
+            nested = []
+            for _ in range(depth):
+                nested = [nested]
+            payload['catalog']['metadata'] = nested
+            with self.subTest(depth=depth), self.assertRaisesRegex(ConfigError, '模型目录'):
+                apply_agent('codex', self.directory, payload, backup=False)
+            self.assertFalse(self.directory.exists())
+
     def test_windows_auth_quotes_path_and_uses_no_unix_commands(self):
         directory = PureWindowsPath(r"C:\Users\用户名 空格' &\配置")
         output = render_config(None, self.payload, directory, "win32")
