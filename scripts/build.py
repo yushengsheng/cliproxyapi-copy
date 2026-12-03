@@ -130,6 +130,10 @@ def main():
                 command.extend(["--add-data", str(source) + ":" + destination])
     if sys.platform == "win32":
         command.extend(["--version-file", str(windows_version_file())])
+        # clr_loader uses CFFI's ABI mode, never its optional C compiler.
+        # Keeping that compiler branch also bundles setuptools on Windows.
+        for module in ("cffi.verifier", "cffi.recompiler", "cffi.ffiplatform", "cffi._shimmed_dist_utils"):
+            command.extend(["--exclude-module", module])
     for package in ("cryptography", "cffi", "pycparser", "tomlkit", "tkinterdnd2", "truststore", "ruamel.yaml", "ruamel.yaml.clib", "pyinstaller", "pywebview", "proxy_tools", "bottle", "typing_extensions"):
         command.extend(["--copy-metadata", package])
     browser_packages = (("pyobjc-core", "pyobjc-framework-Cocoa", "pyobjc-framework-Quartz",

@@ -1,5 +1,6 @@
 from pathlib import Path
 import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -74,12 +75,39 @@ class BuildTests(unittest.TestCase):
                 self.assertNotIn("--strip", command)
                 self.assertIn("webview.__pyinstaller", command)
                 self.assertIn("--exclude-module", command)
+                excluded = [command[index + 1] for index, value in enumerate(command) if value == "--exclude-module"]
+                compiler_modules = {"cffi.verifier", "cffi.recompiler", "cffi.ffiplatform", "cffi._shimmed_dist_utils"}
+                self.assertEqual(set(excluded), {"webview.__pyinstaller"} | (compiler_modules if target == "win32" else set()))
+                self.assertTrue({"cffi", "cffi.api", "cffi.cparser", "_cffi_backend", "pycparser", "clr_loader"}.isdisjoint(excluded))
                 for package in ("tkinterdnd2", "pywebview", "pyinstaller", "cryptography"):
                     position = command.index(package)
                     self.assertEqual(command[position - 1], "--copy-metadata")
                 self.assertIn(str(root / "third_party_licenses") + ":licenses", command)
                 self.assertTrue(any(value.endswith(":licenses/CPython") for value in command))
                 supplementary.assert_not_called()
+
+    def test_cffi_abi_calls_work_without_optional_compiler_modules(self):
+        script = '''import importlib.abc
+import sys
+
+class RuntimeOnly(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in ("cffi.verifier", "cffi.recompiler", "cffi.ffiplatform", "cffi._shimmed_dist_utils") or fullname.split(".", 1)[0] in ("setuptools", "distutils"):
+            raise AssertionError("ABI mode imported a compiler module: " + fullname)
+
+sys.meta_path.insert(0, RuntimeOnly())
+from cffi import FFI
+ffi = FFI()
+ffi.cdef("int abs(int);")
+library = ffi.dlopen("msvcrt.dll" if sys.platform == "win32" else None)
+assert library.abs(-42) == 42
+print("ABI runtime ok")
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            result = subprocess.run([sys.executable, "-I", "-c", script], cwd=temporary,
+                                    capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "ABI runtime ok")
 
     def test_explicit_mac_target_only_supplements_resources_when_different_from_host(self):
         for host in ("arm64", "x86_64"):

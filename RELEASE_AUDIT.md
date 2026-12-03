@@ -1,5 +1,7 @@
 # 0.2.4 发布验收（2026-12-03）
 
+Windows 收集额外排除 CFFI 的四个可选编译模块，保留解析器、ABI 后端和 CLR 库；隔离子进程禁止编译工具导入后仍能调用现成动态库符号，包内模块门禁保持严格。
+
 本版本通过仓库的原生发布工作流构建，要求 macOS arm64、macOS x86_64 与 Windows x64 全部完成测试、源码及包内运行自检、内置网页登录、源码一致性和许可证检查，发布汇总同时核对提交与 SHA-256。任何目标失败或缺失都会阻止创建发行版。
 
 正式构建与下载见 [GitHub Actions](https://github.com/yushengsheng/cliproxyapi-copy/actions/workflows/release.yml) 和 [v0.2.4 Release](https://github.com/yushengsheng/cliproxyapi-copy/releases/tag/v0.2.4)；以该次提交生成的 `.check.json` 与 `SHA256SUMS` 为准。下方为 2026-12-02 的本地准备记录，“未提交、未发布”和本地校验值仅描述当时状态。
