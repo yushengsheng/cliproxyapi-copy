@@ -2108,7 +2108,7 @@ class DesktopFlowTests(unittest.TestCase):
         self.assertNotIn(first.name, self.app.agent_combo.cget('values'))
         self.assertIn(second.name, self.app.agent_combo.cget('values'))
         self.assertEqual(self.app.agent_combo.get(), API_TARGET_LABEL)
-        saved = json.loads(self.app.preferences_path.read_text())
+        saved = json.loads(self.app.preferences_path.read_text(encoding='utf-8'))
         self.assertNotIn('api_client_id', saved)
         self.assertTrue(saved['api_client_selection_required'])
         self.assertFalse(first.directory.exists())

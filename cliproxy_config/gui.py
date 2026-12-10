@@ -233,7 +233,7 @@ class App(TkinterDnD.Tk):
     def _card(self, parent, title, note="", expand=False, **pack):
         border = self._bordered(parent)
         border.pack(fill="both" if expand else "x", expand=expand, **pack)
-        body = ttk.Frame(border, style="Card.TFrame", padding=(14, 8, 14, 10))
+        body = ttk.Frame(border, style="Card.TFrame", padding=(14, 6, 14, 8))
         body.pack(fill="both", expand=True)
         head = ttk.Frame(body, style="Card.TFrame")
         head.pack(fill="x", pady=(0, 8))

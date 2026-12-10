@@ -1,7 +1,8 @@
 """A managed API profile retains one imported source; ordinary Codex keeps both."""
+import base64
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import stat
 import tempfile
 import unittest
@@ -22,7 +23,7 @@ class ManagedAPIImportTests(unittest.TestCase):
     def test_validation_rejects_catalog_or_credentials_of_another_profile(self):
         api.commit_import(api.prepare_import(self.directory,self.payload()),backup=False)
         path = self.directory/'config.toml'
-        baseline = path.read_bytes()
+        baseline = path.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
         for target in ('catalog','auth'):
             with self.subTest(target=target):
                 document = tomlkit.parse(baseline.decode())
@@ -30,12 +31,47 @@ class ManagedAPIImportTests(unittest.TestCase):
                     document['model_catalog_json'] = str(self.homes[2]/config.FILES[2])
                 else:
                     document['model_providers'][config.PROVIDER]['auth'] = config.credential_auth(self.homes[2])
-                path.write_text(tomlkit.dumps(document))
+                # tomlkit preserves CRLF. Text-mode Windows writes would turn
+                # those separators into CRCRLF before ownership was checked.
+                path.write_bytes(tomlkit.dumps(document).encode('utf-8'))
                 with self.assertRaisesRegex(ConfigError,'指向有误'):
                     api.validate(self.directory)
                 self.assert_isolated()
         path.write_bytes(baseline)
         api.validate(self.directory)
+
+    def test_windows_paths_and_encoded_auth_keep_ownership_checks_for_lf_and_crlf(self):
+        directory = PureWindowsPath("C:/Users/Fixture Space ' 名称/Codex API1/profile")
+        other = directory.parent.parent / 'Codex API2/profile'
+        with mock.patch.object(config.sys, 'platform', 'win32'), \
+                mock.patch.dict(config.os.environ, {'SystemRoot': 'C:\\Windows'}):
+            for source in ('cliproxyapi', 'magpie'):
+                states = api._render({}, self.payload(source), directory)
+                files = config.codex_files(source)
+                provider = config.MAGPIE_PROVIDER if source == 'magpie' else config.PROVIDER
+                for newline in ('\n', '\r\n'):
+                    with self.subTest(source=source, newline=repr(newline)):
+                        raw = states['config.toml']['data'].decode('utf-8').replace('\r\n', '\n').replace('\n', newline).encode('utf-8')
+                        current = dict(states, **{'config.toml': {'data': raw, 'mode': 0o600}})
+                        document = tomlkit.parse(raw.decode('utf-8'))
+                        self.assertEqual(document['model_catalog_json'], str(directory / files[2]))
+                        auth = document['model_providers'][provider]['auth']
+                        self.assertTrue(auth['command'].endswith('\\powershell.exe'))
+                        self.assertEqual(list(auth['args'][:4]), ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand'])
+                        script = base64.b64decode(auth['args'][4]).decode('utf-16le')
+                        self.assertIn(str(directory / files[1]).replace("'", "''"), script)
+                        self.assertEqual(api._payload_from_states(current, directory, strict=True)['source'], source)
+                        for target in ('catalog', 'auth'):
+                            with self.subTest(target=target):
+                                changed = tomlkit.parse(raw.decode('utf-8'))
+                                if target == 'catalog':
+                                    changed['model_catalog_json'] = str(other / files[2])
+                                else:
+                                    changed['model_providers'][provider]['auth'] = config.credential_auth(other, source=source)
+                                foreign = dict(current, **{'config.toml': {
+                                    'data': tomlkit.dumps(changed).encode('utf-8'), 'mode': 0o600}})
+                                with self.assertRaisesRegex(ConfigError, '指向有误'):
+                                    api._payload_from_states(foreign, directory, strict=True)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
