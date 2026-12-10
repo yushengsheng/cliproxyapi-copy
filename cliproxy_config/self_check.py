@@ -20,6 +20,7 @@ def run_self_check(app) -> dict:
     payload = {"kind": "connection", "version": 1, "base_url": "https://fixture.invalid/v1",
                "api_key": "self-check-fixture-only", "model": "claude-fixture-model",
                "catalog": {"models": [{"slug": "claude-fixture-model", "context_window": 272000,
+                   "visibility": "list",
                    "supported_reasoning_levels": [{"effort": "high"}], "default_reasoning_level": "high",
                    "input_modalities": ["text", "image"]}]},
                "model_settings": {"model_reasoning_effort": "high"},

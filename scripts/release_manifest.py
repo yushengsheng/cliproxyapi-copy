@@ -35,7 +35,8 @@ def prepare_release(directory: Path, root: Path = ROOT, run_url: str = "") -> st
         if not isinstance(report, dict) or not isinstance(report.get("runtime"), dict):
             raise RuntimeError("发布自检报告格式错误：" + name)
         runtime = report.get("runtime", {})
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        with archive.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
         arch = {"AMD64": "x86_64", "x64": "x86_64", "aarch64": "arm64"}.get(
             runtime.get("architecture"), runtime.get("architecture"))
         valid = (report.get("archive") == name and report.get("version") == VERSION

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .config import effective_model_settings, validate_connection
 from .crypto import ConfigError
@@ -44,14 +44,14 @@ class ModelSelection:
         if index == self.key_index and gateway.models:
             return False
         self.clear()
-        self.gateway = Gateway(gateway.base_url, gateway.keys)
+        self.gateway = replace(gateway, models=())
         self.key_index = index
         return True
 
     def use_models(self, models: tuple[dict, ...]) -> None:
         if not self.gateway:
             raise ConfigError("请先获取或导入模型。")
-        self.gateway = Gateway(self.gateway.base_url, self.gateway.keys, models)
+        self.gateway = replace(self.gateway, models=models)
 
     def use_connection(self, payload: dict) -> None:
         payload = deepcopy(validate_connection(payload))
@@ -59,7 +59,8 @@ class ModelSelection:
         # Exports copy rows in make_connection; the caller's data stays isolated.
         models = tuple({"id": row["slug"], "owned_by": "导入节点", "codex": row}
                        for row in payload["catalog"]["models"])
-        self.use_gateway(Gateway(payload["base_url"], (payload["api_key"],), models))
+        self.use_gateway(Gateway(payload["base_url"], (payload["api_key"],), models,
+                                 source=payload.get("source", "cliproxyapi")))
         self.imported_payload = payload
         self.selected.update(row["id"] for row in models)
         self.default_model = payload["model"]
@@ -88,7 +89,7 @@ class ModelSelection:
             raise ConfigError("请先获取或导入模型，再勾选要使用的模型。")
         rows = [row for row in gateway.models if row["id"] in self.selected]
         payload = make_connection(gateway.base_url, gateway.keys[self.key_index], rows, self.default_model,
-                                  require_capabilities=False)
+                                  require_capabilities=False, source=gateway.source)
         if self.imported_payload:
             payload["provider_settings"].update(self.imported_payload["provider_settings"])
             if payload["model"] == self.imported_payload["model"]:

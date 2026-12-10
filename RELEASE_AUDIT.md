@@ -1,3 +1,15 @@
+# 0.3.0 发布审核（2026-12-10）
+
+本版增加 Magpie 导入、多 Codex API 独立实例、来源覆盖更新、明确的目标选择与安全删除，并优化常驻共享同步和界面响应。发布内容限于程序、测试、脚本及公共文档；本机账号诊断、连接信息和会话交接记录不上传。
+
+本地发布前已完成 650 项回归和 macOS arm64 最终 ZIP 验证。正式发布必须由当前提交在 macOS arm64、macOS x86_64、Windows x64 原生 runner 全部通过测试、程序自检、包内源码与许可证检查、解压运行及内置网页登录后生成。
+
+构建和下载入口：[原生发布工作流](https://github.com/yushengsheng/cliproxyapi-copy/actions/workflows/release.yml)、[v0.3.0 Release](https://github.com/yushengsheng/cliproxyapi-copy/releases/tag/v0.3.0)。提交、各平台架构、最低系统、运行检查和摘要以发行版附带 `.check.json` / `SHA256SUMS` 为准；具体本地测量见 [优化记录](docs/small-and-beautiful.md)。
+
+以下为已发布 v0.2.4 及更早的历史记录，不作为 v0.3.0 的验证结果。
+
+---
+
 # 0.2.4 发布验收（2026-12-03）
 
 Windows 收集额外排除 CFFI 的四个可选编译模块，保留解析器、ABI 后端和 CLR 库；隔离子进程禁止编译工具导入后仍能调用现成动态库符号，包内模块门禁保持严格。

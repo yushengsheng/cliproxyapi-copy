@@ -115,8 +115,10 @@ def main():
                 raise RuntimeError("交付包缺少许可说明：" + suffix)
         if sys.platform == "darwin" and not any(name.endswith("/licenses/PyObjC.txt") for name in names):
             raise RuntimeError("交付包缺少 PyObjC 许可说明。")
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     report = {"version": VERSION, "archive": archive.name,
-              "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+              "sha256": digest,
               "archive_crc": "ok", "private_files": "none", "licenses": "ok",
               "source_revision": os.environ.get("GITHUB_SHA")}
     with tempfile.TemporaryDirectory(prefix="cliproxy-release-中文 空格-") as temporary:

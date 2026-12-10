@@ -1,5 +1,7 @@
 from pathlib import Path
+import os
 import tempfile
+import threading
 import time
 from types import MethodType, SimpleNamespace
 import unittest
@@ -8,7 +10,8 @@ from unittest import mock
 from cliproxy_config.agents import AGENTS
 from cliproxy_config.crypto import ConfigError, decrypt, encrypt
 from cliproxy_config.gateway import Gateway, make_connection
-from cliproxy_config.gui import App, main
+from cliproxy_config.gui import API_TARGET_LABEL, TARGET_LABELS, App, main
+from cliproxy_config.model_selection import ModelSelection
 from test_config import PASSWORD
 from model_fixtures import model_row
 
@@ -239,13 +242,21 @@ class DesktopErrorHandlingTests(unittest.TestCase):
                 app = mock.Mock(busy=False, result_window=None)
                 app._agent_id.return_value = 'codex'
                 app._target.return_value = Path(tempfile.gettempdir()) / 'fixture-client'
+                def run(worker, done, status, failed=None, **options):
+                    try:
+                        value = worker()
+                    except ConfigError as error:
+                        app._error(str(error))
+                    else:
+                        done(value)
+                app._run.side_effect = run
                 with mock.patch('cliproxy_config.gui.' + preparation,
                                 side_effect=PermissionError('private fixture detail')):
                     method(app)
                 app._error.assert_called_once_with('无法读取目标软件配置，请检查目录权限和文件状态。')
                 app._password.assert_not_called()
                 app._backup_location.assert_not_called()
-                app._run.assert_not_called()
+                app._run.assert_called_once()
                 self.assertFalse(app.busy)
 
     def test_invalid_saved_directory_falls_back_to_home(self):
@@ -258,6 +269,1573 @@ class DesktopErrorHandlingTests(unittest.TestCase):
                 self.assertEqual(App._initial_directory(app, 'export'), str(home))
         with mock.patch('cliproxy_config.gui.Path.is_dir', side_effect=OSError('unavailable')):
             self.assertEqual(App._initial_directory(app, 'export'), str(Path.home()))
+
+
+class SourceAndClientRoutingTests(unittest.TestCase):
+    Variable = ModelTreeProjectionTests.Variable
+
+    def source_app(self, source='Magpie'):
+        url = 'http://127.0.0.1:51595/' if source == 'Magpie' else 'https://fixture.invalid/management.html#/'
+        app = SimpleNamespace(busy=False, source=self.Variable(source), url=self.Variable(url),
+            browser=self.Variable('内置登录窗口'), magpie_base_url=self.Variable('https://fixture.invalid/v1'),
+            magpie_api_key=self.Variable('fixture-magpie-key'), _api_client=None, _source_changed=mock.Mock(), _run=mock.Mock())
+        app._source_id = MethodType(App._source_id, app)
+        return app
+
+    def test_magpie_source_uses_explicit_api_settings_and_preserves_cli_reader(self):
+        for source in ('Magpie', 'CLIProxyAPI'):
+            with self.subTest(source=source):
+                app = self.source_app(source)
+                gateway = object()
+                with mock.patch('cliproxy_config.gui.read_magpie', return_value=gateway) as magpie, \
+                     mock.patch('cliproxy_config.gui.read_browser', return_value=gateway) as cli:
+                    App._fetch(app)
+                    result = app._run.call_args.args[0]()
+                self.assertIs(result[0], gateway)
+                if source == 'Magpie':
+                    magpie.assert_called_once_with('http://127.0.0.1:51595/', '内置登录窗口',
+                        base_url='https://fixture.invalid/v1', api_key='fixture-magpie-key')
+                    cli.assert_not_called()
+                else:
+                    cli.assert_called_once_with('https://fixture.invalid/management.html#/', '内置登录窗口')
+                    magpie.assert_not_called()
+
+    def test_magpie_external_browser_falls_back_only_once(self):
+        from cliproxy_config.browser import BrowserUnavailable
+        app = self.source_app()
+        app.browser.set('Chrome')
+        gateway = object()
+        with mock.patch('cliproxy_config.gui.read_magpie', side_effect=[BrowserUnavailable('fixture'), gateway]) as reader:
+            App._fetch(app)
+            result = app._run.call_args.args[0]()
+        self.assertEqual(result, (gateway, '内置登录窗口'))
+        self.assertEqual([call.args[1] for call in reader.call_args_list], ['Chrome', '内置登录窗口'])
+
+    def test_magpie_login_uses_one_worker_and_keeps_current_models(self):
+        app = self.source_app()
+        app.status = self.Variable()
+        app.selection = SimpleNamespace(selected={'fixture-model'})
+        with mock.patch('cliproxy_config.gui.open_magpie_login') as login:
+            App._open_magpie_login(app)
+            login.assert_not_called()
+            app._run.call_args.args[0]()
+            app._run.call_args.args[1](None)
+        login.assert_called_once_with('http://127.0.0.1:51595/')
+        self.assertEqual(app.selection.selected, {'fixture-model'})
+        app._source_changed.assert_not_called()
+        app._run.assert_called_once()
+
+    def test_preferences_keep_source_addresses_separate_and_never_store_magpie_key(self):
+        import json
+        with tempfile.TemporaryDirectory() as folder:
+            app = self.source_app()
+            app._source_addresses = {'cliproxyapi': 'https://fixture.invalid/management.html#/', 'magpie': ''}
+            app.preferences = {'magpie_api_key': 'discard-old-value'}
+            app._api_client = SimpleNamespace(client_id='fixture-2')
+            app.preferences_path = Path(folder).resolve() / 'preferences.json'
+            for field in ('backup_enabled', 'backup_encrypted', 'export_encrypted'):
+                setattr(app, field, self.Variable(True))
+            self.assertTrue(App._save_preferences(app))
+            saved = json.loads(app.preferences_path.read_text(encoding='utf-8'))
+            self.assertEqual(saved['source'], 'magpie')
+            self.assertEqual(saved['url'], 'https://fixture.invalid/management.html#/')
+            self.assertEqual(saved['magpie_url'], 'http://127.0.0.1:51595/')
+            self.assertEqual(saved['magpie_base_url'], 'https://fixture.invalid/v1')
+            self.assertEqual(saved['api_client_id'], 'fixture-2')
+            self.assertNotIn('magpie_api_key', saved)
+            self.assertNotIn('fixture-magpie-key', app.preferences_path.read_text(encoding='utf-8'))
+
+    def test_invalid_saved_magpie_addresses_do_not_persist_url_credentials(self):
+        import json
+        with tempfile.TemporaryDirectory() as folder:
+            app = self.source_app()
+            app.url.set('http://127.0.0.1:51595/?key=fixture-query-secret')
+            app.magpie_base_url.set('https://fixture.invalid/v1?key=fixture-query-secret')
+            app._source_addresses = {'cliproxyapi': '', 'magpie': ''}
+            app.preferences = {}
+            app.preferences_path = Path(folder).resolve() / 'preferences.json'
+            for field in ('backup_enabled', 'backup_encrypted', 'export_encrypted'):
+                setattr(app, field, self.Variable(True))
+            self.assertTrue(App._save_preferences(app))
+            serialized = app.preferences_path.read_text(encoding='utf-8')
+            self.assertNotIn('fixture-query-secret', serialized)
+            self.assertEqual(json.loads(serialized)['magpie_base_url'], '')
+
+    def test_source_switch_restores_address_and_clears_explicit_key(self):
+        app = self.source_app('CLIProxyAPI')
+        app.url.set('https://fixture.invalid/management.html#/')
+        app._active_source = 'cliproxyapi'
+        app._source_addresses = {'cliproxyapi': '', 'magpie': 'http://127.0.0.1:51595/'}
+        app._sync_source_controls = mock.Mock()
+        app.source.set('Magpie')
+        App._source_kind_changed(app)
+        self.assertEqual(app.url.get(), 'http://127.0.0.1:51595/')
+        self.assertEqual(app.magpie_api_key.get(), '')
+        app.source.set('CLIProxyAPI')
+        App._source_kind_changed(app)
+        self.assertEqual(app.url.get(), 'https://fixture.invalid/management.html#/')
+
+    def test_magpie_key_refresh_uses_magpie_catalog(self):
+        gateway = SimpleNamespace(base_url='https://fixture.invalid/v1', keys=('fixture-key',), source='magpie')
+        app = SimpleNamespace(busy=False, keys=mock.Mock(), model=self.Variable(), defaults=mock.Mock(),
+            selection=mock.Mock(gateway=gateway), _render_models=mock.Mock(), _clear_preview=mock.Mock(),
+            _run=mock.Mock())
+        app.keys.current.return_value = 0
+        app.selection.switch_key.return_value = True
+        with mock.patch('cliproxy_config.gui.fetch_models', return_value=()) as fetch:
+            App._key_changed(app)
+            app._run.call_args.args[0]()
+        fetch.assert_called_once_with('https://fixture.invalid/v1', 'fixture-key', source='magpie')
+
+    def test_unavailable_api_client_does_not_change_official_directory(self):
+        app = self.client_app('official-fixture')
+        App._api_client_ready(app, SimpleNamespace(available=False, directory=Path('api-fixture'), notes=('未创建。',)))
+        self.assertEqual(app.directory.get(), 'official-fixture')
+        App._api_client_ready(app, SimpleNamespace(available=True, directory=Path('api-fixture'), notes=('已发现。',)))
+        self.assertEqual(app.directory.get(), 'api-fixture')
+        self.assertEqual(app.agent.get(), API_TARGET_LABEL)
+        self.assertEqual(app._original_codex_directory, 'official-fixture')
+
+    def client_app(self, directory):
+        app = SimpleNamespace(agent=self.Variable(AGENTS['codex'].label),
+            directory=self.Variable(str(directory)), status=self.Variable(), api_client_name=self.Variable(),
+            _active_target=AGENTS['codex'].label, _original_codex_directory='', _api_client=None,
+            _api_clients=(), _api_client_choices={}, _api_selection_required=False, api_client_choice=self.Variable(),
+            api_client_combo=mock.Mock(), target_choice=self.Variable(), _target_api_choices={}, agent_combo=mock.Mock(),
+            backup_enabled=self.Variable(False), backup_encrypted=self.Variable(False),
+            preferences={}, busy=False, _error=mock.Mock(), _run=mock.Mock(),
+            _clear_preview=mock.Mock(), _discover_api_client=mock.Mock(), _sync_login_controls=mock.Mock())
+        app._agent_id = MethodType(App._agent_id, app)
+        app._target = MethodType(App._target, app)
+        app._api_display_name = MethodType(App._api_display_name, app)
+        app._api_identity = App._api_identity
+        app._payload_reader = lambda: app._payload
+        for name in ('_api_context', '_set_api_clients', '_remember_api_client', '_choose_api_client',
+                     '_api_selection_needed', '_api_client_changed', '_api_client_ready', '_sync_target_choices',
+                     '_operation_context'):
+            setattr(app, name, MethodType(getattr(App, name), app))
+        return app
+
+    def test_api_target_has_distinct_label_and_reuses_codex_adapter(self):
+        self.assertEqual(TARGET_LABELS[:2], (AGENTS['codex'].label, API_TARGET_LABEL))
+        self.assertEqual(len(TARGET_LABELS), len(AGENTS) + 1)
+        app = self.client_app('official-fixture')
+        app.agent.set(API_TARGET_LABEL)
+        self.assertEqual(app._agent_id(), 'codex')
+
+    def test_api_and_official_targets_restore_their_own_directories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            official, api = (Path(folder).resolve() / name for name in ('official', 'api'))
+            app = self.client_app(official)
+            client = SimpleNamespace(available=True, directory=api, notes=(), launcher=Path('Codex API.app'))
+            App._api_client_ready(app, client)
+            self.assertEqual(app._target(), api)
+            self.assertEqual(app.api_client_name.get(), '当前客户端：Codex API')
+            app.agent.set(AGENTS['codex'].label)
+            App._agent_changed(app)
+            self.assertEqual(app._target(), official)
+            app.agent.set(API_TARGET_LABEL)
+            App._agent_changed(app)
+            self.assertEqual(app._target(), api)
+            app._discover_api_client.assert_not_called()
+
+    def test_missing_api_target_prepares_client_before_configuration_import(self):
+        from cliproxy_config.agents import prepare_import
+        with tempfile.TemporaryDirectory() as folder:
+            app = self.client_app(Path(folder).resolve() / 'official')
+            app.agent.set(API_TARGET_LABEL)
+            App._agent_changed(app)
+            app._discover_api_client.assert_called_once()
+            App._api_client_ready(app, SimpleNamespace(available=False, directory=None, notes=()))
+            self.assertEqual(app.agent.get(), API_TARGET_LABEL)
+            self.assertEqual(app.directory.get(), '')
+            app.busy, app.result_window = False, None
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app._payload, app._password, app._backup_location = mock.Mock(return_value=payload), mock.Mock(), mock.Mock()
+            app._prepare_api_import = mock.Mock()
+            app._error, app._run = mock.Mock(), mock.Mock()
+            with mock.patch('cliproxy_config.gui.prepare_agent_import') as prepare:
+                App._apply(app)
+                app._payload.assert_not_called()
+                worker, done = app._run.call_args.args[:2]
+                done(worker())
+            prepare.assert_not_called()
+            app._payload.assert_called_once()
+            self.assertIsNotNone(prepare_import('codex', payload).payload)
+            app._prepare_api_import.assert_called_once()
+            app._password.assert_not_called()
+            app._backup_location.assert_not_called()
+            app._run.assert_called_once()
+            app._error.assert_not_called()
+
+    def api_import_app(self, directory, payload):
+        app = self.client_app(directory)
+        app.agent.set(API_TARGET_LABEL)
+        app._active_target = API_TARGET_LABEL
+        app._original_codex_directory = str(directory)
+        app.directory.set('')
+        app.busy, app.result_window = False, None
+        app._payload = mock.Mock(return_value=payload)
+        app._error, app._password, app._backup_location = mock.Mock(), mock.Mock(), mock.Mock()
+        app.backup_enabled = self.Variable(False)
+        app.model = self.Variable(payload['model'])
+        app._save_preferences = mock.Mock(return_value=True)
+        app._show_import_result = mock.Mock()
+        app._prepare_api_import = MethodType(App._prepare_api_import, app)
+        app._api_client_ready = MethodType(App._api_client_ready, app)
+        app._apply = MethodType(App._apply, app)
+        app.selection = SimpleNamespace(selected={payload['model']})
+
+        def run(worker, done, status, failed=None, *, clear_password=True):
+            self.assertFalse(app.busy, 'workers must remain sequential')
+            app.busy = True
+            try:
+                result = worker()
+            except ConfigError as error:
+                app.busy = False
+                (failed or app._error)(str(error))
+                return
+            app.busy = False
+            done(result)
+        app._run = mock.Mock(side_effect=run)
+        return app
+
+    def test_normal_api_import_creates_compatible_client_and_continues_for_both_sources(self):
+        from cliproxy_config.agents import prepare_import
+        for source in ('cliproxyapi', 'magpie'):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as folder:
+                official, api = (Path(folder).resolve() / name for name in ('official', 'api'))
+                payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                    [model_row('claude-fixture')], 'claude-fixture', source=source)
+                app = self.api_import_app(official, payload)
+                unavailable = SimpleNamespace(available=False, directory=None, installed=False,
+                    notes=('未发现可用入口。',))
+                ready = SimpleNamespace(available=True, directory=api, notes=(), launcher=Path('Codex API.app'))
+                prepared = SimpleNamespace(plan=prepare_import('codex', payload), directory=api, recovered=False)
+                with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=()) as discover, \
+                     mock.patch('cliproxy_config.gui.create_codex_api', return_value=ready) as create, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import', return_value=prepared) as prepare, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import', return_value=None) as commit:
+                    app._apply()
+                discover.assert_called_once_with()
+                create.assert_called_once_with(new_instance=True, base_directory=official)
+                prepare.assert_called_once_with(ready, payload)
+                commit.assert_called_once_with(prepared, None, backup=False, backup_path=None)
+                self.assertEqual(app._run.call_count, 4)
+                self.assertFalse(app.busy)
+                self.assertEqual(app.agent.get(), API_TARGET_LABEL)
+                self.assertEqual(app.directory.get(), str(api))
+                self.assertEqual(app._original_codex_directory, str(official))
+                self.assertEqual(app.selection.selected, {'claude-fixture'})
+                self.assertEqual(app._show_import_result.call_args.kwargs['target_label'], API_TARGET_LABEL)
+                app._password.assert_not_called()
+                app._backup_location.assert_not_called()
+                app._error.assert_not_called()
+
+    def test_normal_api_import_uses_discovered_client_without_creating_again(self):
+        from cliproxy_config.agents import prepare_import
+        with tempfile.TemporaryDirectory() as folder:
+            official, api = (Path(folder).resolve() / name for name in ('official', 'api'))
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app = self.api_import_app(official, payload)
+            ready = SimpleNamespace(available=True, directory=api, notes=())
+            prepared = SimpleNamespace(plan=prepare_import('codex', payload), directory=api, recovered=False)
+            with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=(ready,)), \
+                 mock.patch('cliproxy_config.gui.create_codex_api') as create, \
+                 mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import', return_value=prepared), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import', return_value=None) as commit:
+                app._apply()
+            create.assert_not_called()
+            commit.assert_called_once()
+
+    def test_api_preparation_failures_preserve_reason_and_never_import_to_official_target(self):
+        for phase in ('discovery', 'creation'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as folder:
+                official = Path(folder).resolve() / 'official'
+                payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                    [model_row('claude-fixture')], 'claude-fixture')
+                app = self.api_import_app(official, payload)
+                unavailable = SimpleNamespace(available=False, directory=None, notes=())
+                failure = ConfigError('未找到已安装的 Codex，请指定本体。')
+                with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients',
+                        side_effect=failure if phase == 'discovery' else None, return_value=()), \
+                     mock.patch('cliproxy_config.gui.create_codex_api', side_effect=failure) as create, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import') as prepare, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import') as commit:
+                    app._apply()
+                if phase == 'discovery':
+                    create.assert_not_called()
+                app._error.assert_called_once_with(str(failure))
+                prepare.assert_not_called()
+                commit.assert_not_called()
+                self.assertEqual(app.directory.get(), '')
+                self.assertEqual(app.agent.get(), API_TARGET_LABEL)
+                self.assertEqual(app.selection.selected, {'claude-fixture'})
+                self.assertFalse(app.busy)
+
+    def test_empty_or_incompatible_selection_does_not_create_client(self):
+        with tempfile.TemporaryDirectory() as folder:
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('gpt-image-1')], 'gpt-image-1')
+            app = self.api_import_app(Path(folder).resolve() / 'official', payload)
+            with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=()) as discover, \
+                 mock.patch('cliproxy_config.gui.create_codex_api') as create:
+                app._apply()
+                app._payload.side_effect = ConfigError('请先勾选模型。')
+                app._apply()
+            discover.assert_not_called()
+            create.assert_not_called()
+            self.assertEqual(app._run.call_count, 2)
+            app._show_import_result.assert_called_once()
+            app._error.assert_called_once_with('请先勾选模型。')
+
+    def test_unsupported_legacy_entry_requires_explicit_client_creation(self):
+        app = self.client_app('official-fixture')
+        app.agent.set(API_TARGET_LABEL)
+        App._api_client_ready(app, SimpleNamespace(available=False, directory=None, installed=True, legacy=True,
+            notes=('旧入口不兼容。',)))
+        self.assertIn('旧入口不兼容', app.status.get())
+        self.assertIn('不能安全适配', app.status.get())
+        self.assertIn('显式创建', app.status.get())
+        self.assertIn('不会自动创建', app.status.get())
+        self.assertEqual(app.directory.get(), '')
+
+    def test_unsupported_legacy_cannot_trigger_automatic_creation_or_another_client_import(self):
+        for source in ('cliproxyapi', 'magpie'):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                    [model_row('claude-fixture')], 'claude-fixture', source=source)
+                app = self.api_import_app(root / 'official', payload)
+                unsupported = SimpleNamespace(available=False, installed=True, legacy=True, managed=False,
+                    directory=root / 'old-profile', launcher=root / 'Codex API.app', notes=('旧后台版本不支持。',))
+                with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=(unsupported,)), \
+                     mock.patch('cliproxy_config.gui.create_codex_api') as create, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import') as prepare, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import') as commit:
+                    app._apply()
+                create.assert_not_called()
+                prepare.assert_not_called()
+                commit.assert_not_called()
+                self.assertIn('旧后台版本不支持', app._error.call_args.args[0])
+                self.assertIn('不会自动创建或切换', app._error.call_args.args[0])
+                self.assertEqual(app.directory.get(), '')
+                self.assertEqual(app.selection.selected, {'claude-fixture'})
+
+    def opening_api_app(self, directory):
+        app = self.client_app(directory / 'official')
+        client = SimpleNamespace(available=True, installed=True, managed=True,
+            directory=directory / 'api', notes=(), launcher=directory / 'Codex API（配置助手）.app')
+        App._api_client_ready(app, client)
+        app.busy = False
+        app._error, app._run = mock.Mock(), mock.Mock()
+        app._api_client_ready = MethodType(App._api_client_ready, app)
+        app.selection = SimpleNamespace(selected={'fixture-model'})
+        return app, client
+
+    def test_discovery_refreshes_explicit_managed_binding_without_switching_to_legacy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app, bound = self.opening_api_app(Path(folder).resolve())
+            current = SimpleNamespace(**vars(bound))
+            with mock.patch('cliproxy_config.gui.api_client_facade.refresh_api_client', return_value=current) as refresh, \
+                 mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=()) as discover:
+                App._discover_api_client(app)
+                result = app._run.call_args.args[0]()
+                app._run.call_args.args[1](result)
+            refresh.assert_called_once_with(bound)
+            discover.assert_called_once_with()
+            self.assertIs(app._api_client, current)
+            self.assertEqual(app.directory.get(), str(bound.directory))
+            self.assertEqual(app.selection.selected, {'fixture-model'})
+
+    def test_bound_discovery_failure_preserves_identity_and_directory(self):
+        for failure in ('unavailable', 'different-client'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                app, bound = self.opening_api_app(root)
+                current = SimpleNamespace(**vars(bound))
+                if failure == 'unavailable':
+                    current.available = False
+                    current.notes = ('绑定入口已消失。',)
+                else:
+                    current.directory = root / 'other-profile'
+                    current.launcher = root / 'other-client.app'
+                with mock.patch('cliproxy_config.gui.api_client_facade.refresh_api_client', return_value=current), \
+                     mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=()) as discover, \
+                     mock.patch('cliproxy_config.gui.create_codex_api') as create:
+                    App._discover_api_client(app)
+                    result = app._run.call_args.args[0]()
+                    app._run.call_args.args[1](result)
+                discover.assert_called_once_with()
+                create.assert_not_called()
+                self.assertIs(app._api_client, current if failure == 'unavailable' else bound)
+                self.assertEqual(app.directory.get(), str(bound.directory))
+                self.assertIn('未切换到其他客户端', app._error.call_args.args[0])
+                if failure == 'unavailable':
+                    with self.assertRaises(ConfigError):
+                        app._target()
+
+    def test_first_discovery_without_binding_uses_default_existing_client(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            app = self.client_app(root / 'official')
+            app.busy, app._run = False, mock.Mock()
+            app._api_client_ready = MethodType(App._api_client_ready, app)
+            client = SimpleNamespace(available=True, installed=True, legacy=True, managed=False,
+                directory=root / 'old-profile', launcher=root / 'Codex API.app', notes=())
+            with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=(client,)) as discover, \
+                 mock.patch('cliproxy_config.gui.api_client_facade.refresh_api_client') as refresh:
+                App._discover_api_client(app)
+                result = app._run.call_args.args[0]()
+                app._run.call_args.args[1](result)
+            discover.assert_called_once_with()
+            refresh.assert_not_called()
+            self.assertIs(app._api_client, client)
+            self.assertEqual(app.api_client_name.get(), '当前客户端：Codex API（原有入口）')
+
+    def test_open_api_client_refreshes_bound_identity_and_supports_legacy_or_managed(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as folder:
+                app, client = self.opening_api_app(Path(folder).resolve())
+                client.legacy, client.managed = legacy, not legacy
+                with mock.patch('cliproxy_config.gui.api_client_facade.refresh_api_client', return_value=client) as refresh, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.validate_api_client') as validate, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=()) as discover, \
+                     mock.patch('cliproxy_config.gui.launch_codex_api') as launch:
+                    App._open_api_client(app)
+                    launch.assert_not_called()
+                    result = app._run.call_args.args[0]()
+                    app._run.call_args.args[1](result)
+                refresh.assert_called_once_with(client)
+                discover.assert_not_called()
+                validate.assert_called_once_with(client)
+                launch.assert_called_once_with(client)
+                app._run.assert_called_once()
+                app._error.assert_not_called()
+                self.assertEqual(app.agent.get(), API_TARGET_LABEL)
+                self.assertEqual(app.directory.get(), str(client.directory))
+                self.assertEqual(app.selection.selected, {'fixture-model'})
+                self.assertIn(client.launcher.stem, app.status.get())
+                if legacy:
+                    self.assertIn('原有入口', app.status.get())
+                self.assertIn('已请求打开', app.status.get())
+
+    def test_open_api_client_rejects_unavailable_or_different_bound_identity(self):
+        for kind in ('unavailable', 'different-directory', 'different-launcher'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                app, client = self.opening_api_app(root)
+                actual = SimpleNamespace(**vars(client))
+                if kind == 'unavailable':
+                    actual.available = False
+                elif kind == 'different-directory':
+                    actual.directory = root / 'other-api'
+                else:
+                    actual.launcher = root / 'other-launcher.app'
+                with mock.patch('cliproxy_config.gui.api_client_facade.refresh_api_client', return_value=actual), \
+                     mock.patch('cliproxy_config.gui.api_client_facade.validate_api_client') as validate, \
+                     mock.patch('cliproxy_config.gui.launch_codex_api') as launch:
+                    App._open_api_client(app)
+                    with self.assertRaises(ConfigError):
+                        app._run.call_args.args[0]()
+                validate.assert_not_called()
+                launch.assert_not_called()
+                self.assertEqual(app.directory.get(), str(client.directory))
+                self.assertEqual(app.selection.selected, {'fixture-model'})
+
+    def test_open_api_client_requires_imported_configuration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app, client = self.opening_api_app(Path(folder).resolve())
+            with mock.patch('cliproxy_config.gui.api_client_facade.refresh_api_client', return_value=client), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.validate_api_client',
+                     side_effect=ConfigError('请先向当前客户端导入模型。')) as validate, \
+                 mock.patch('cliproxy_config.gui.launch_codex_api') as launch:
+                App._open_api_client(app)
+                with self.assertRaisesRegex(ConfigError, '请先.*导入模型'):
+                    app._run.call_args.args[0]()
+            validate.assert_called_once_with(client)
+            launch.assert_not_called()
+
+    def test_open_api_client_preserves_safe_facade_validation_reason(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app, client = self.opening_api_app(Path(folder).resolve())
+            with mock.patch('cliproxy_config.gui.api_client_facade.refresh_api_client', return_value=client), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.validate_api_client',
+                     side_effect=ConfigError('当前客户端的权威模型源不可用。')), \
+                 mock.patch('cliproxy_config.gui.launch_codex_api') as launch:
+                App._open_api_client(app)
+                with self.assertRaisesRegex(ConfigError, '权威模型源不可用'):
+                    app._run.call_args.args[0]()
+            launch.assert_not_called()
+
+    def test_open_api_client_without_verified_target_only_shows_guidance(self):
+        app = self.client_app('official-fixture')
+        app.busy = False
+        app._error, app._run = mock.Mock(), mock.Mock()
+        with mock.patch('cliproxy_config.gui.launch_codex_api') as launch:
+            App._open_api_client(app)
+            app._error.assert_called_once_with('请先选择 Codex API（独立客户端）目标。')
+            app._error.reset_mock()
+            app.agent.set(API_TARGET_LABEL)
+            app.directory.set('')
+            App._open_api_client(app)
+            app._error.assert_called_once_with('请先一键导入模型，完成独立入口创建和配置后再打开。')
+            app.busy = True
+            app._error.reset_mock()
+            App._open_api_client(app)
+        app._run.assert_not_called()
+        app._error.assert_not_called()
+        launch.assert_not_called()
+
+    def legacy_import_app(self, directory, payload):
+        app = self.api_import_app(directory / 'official', payload)
+        client = SimpleNamespace(available=True, installed=True, managed=False, legacy=True,
+            directory=directory / 'original-api', launcher=directory / 'Codex API.app', notes=())
+        App._api_client_ready(app, client)
+        return app, client
+
+    def test_existing_client_import_uses_facade_and_keeps_real_name_for_all_results(self):
+        from cliproxy_config.agents import prepare_import
+        for source in ('cliproxyapi', 'magpie'):
+            for result in ('success', 'failure', 'empty'):
+                with self.subTest(source=source, result=result), tempfile.TemporaryDirectory() as folder:
+                    model = 'gpt-image-1' if result == 'empty' else 'claude-fixture'
+                    payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                        [model_row(model)], model, source=source)
+                    app, client = self.legacy_import_app(Path(folder).resolve(), payload)
+                    prepared = SimpleNamespace(client=client, directory=client.directory,
+                        plan=prepare_import('codex', payload), recovered=False)
+                    failure = ConfigError('当前客户端写入失败。') if result == 'failure' else None
+                    with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import', return_value=prepared) as prepare, \
+                         mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import', side_effect=failure) as commit, \
+                         mock.patch('cliproxy_config.gui.prepare_agent_import') as native_prepare, \
+                         mock.patch('cliproxy_config.gui.commit_agent_import') as native_commit, \
+                         mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=()) as discover, \
+                         mock.patch('cliproxy_config.gui.create_codex_api') as create:
+                        app._apply()
+                    prepare.assert_called_once_with(client, payload)
+                    if result == 'empty':
+                        commit.assert_not_called()
+                    else:
+                        commit.assert_called_once_with(prepared, None, backup=False, backup_path=None)
+                    native_prepare.assert_not_called()
+                    native_commit.assert_not_called()
+                    discover.assert_not_called()
+                    create.assert_not_called()
+                    self.assertEqual(app.api_client_name.get(), '当前客户端：Codex API（原有入口）')
+                    self.assertEqual(app._show_import_result.call_args.kwargs['client_name'], 'Codex API（原有入口）')
+                    self.assertEqual(app.selection.selected, {model})
+
+    def test_api_backup_cancellation_never_commits_compatibility_changes(self):
+        from cliproxy_config.agents import prepare_import
+        for cancel in ('password', 'location'):
+            with self.subTest(cancel=cancel), tempfile.TemporaryDirectory() as folder:
+                payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                    [model_row('claude-fixture')], 'claude-fixture')
+                app, client = self.legacy_import_app(Path(folder).resolve(), payload)
+                app.backup_enabled = self.Variable(True)
+                app.backup_encrypted = self.Variable(cancel == 'password')
+                app._password.return_value = None
+                app._backup_location.return_value = None
+                prepared = SimpleNamespace(client=client, directory=client.directory,
+                    plan=prepare_import('codex', payload), recovered=False)
+                with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import', return_value=prepared), \
+                     mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import') as commit:
+                    app._apply()
+                commit.assert_not_called()
+                app._run.assert_called_once()
+                self.assertEqual(app.selection.selected, {'claude-fixture'})
+
+    def test_api_preview_uses_bound_client_facade_and_real_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app, client = self.legacy_import_app(Path(folder).resolve(), payload)
+            app.preview, app.preview_window = mock.Mock(), mock.Mock()
+            with mock.patch('cliproxy_config.gui.api_client_facade.preview_api_client', return_value='masked preview') as preview, \
+                 mock.patch('cliproxy_config.gui.preview_agent') as native:
+                App._preview(app)
+            preview.assert_called_once_with(client, payload)
+            native.assert_not_called()
+            self.assertIn('Codex API（原有入口）', app.preview_window.title.call_args.args[0])
+            self.assertIn('当前客户端：Codex API（原有入口）', app.preview.insert.call_args.args[1])
+
+    def test_api_restore_dispatches_to_bound_client_facade(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app, client = self.legacy_import_app(root, payload)
+            app._initial_directory = mock.Mock(return_value=str(root))
+            app._backup_location.return_value = root / 'before-restore.cproxybackup'
+            prepared = object()
+            with mock.patch('cliproxy_config.gui.filedialog.askopenfilename', return_value=str(root / 'selected.cproxybackup')), \
+                 mock.patch('cliproxy_config.gui.read_bytes', return_value=b'fixture-backup'), \
+                 mock.patch('cliproxy_config.gui.is_encrypted', return_value=False), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_restore', return_value=prepared) as prepare, \
+                 mock.patch('cliproxy_config.gui.api_client_facade.commit_api_restore', return_value=root / 'saved') as commit, \
+                 mock.patch('cliproxy_config.gui.prepare_agent_restore') as native_prepare, \
+                 mock.patch('cliproxy_config.gui.commit_agent_restore') as native_commit:
+                App._restore(app)
+            prepare.assert_called_once_with(client, b'fixture-backup', None)
+            commit.assert_called_once_with(prepared, None, backup_path=root / 'before-restore.cproxybackup')
+            native_prepare.assert_not_called()
+            native_commit.assert_not_called()
+            self.assertIn('Codex API（原有入口）', app.status.get())
+
+    def test_api_target_rejects_old_login_and_source_switch_actions(self):
+        for mode in ('oauth', 'cliproxyapi', 'magpie'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                    [model_row('claude-fixture')], 'claude-fixture')
+                app, client = self.legacy_import_app(Path(folder).resolve(), payload)
+                with mock.patch('cliproxy_config.gui.api_client_facade.validate_api_login') as validate, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.switch_api_login') as switch, \
+                     mock.patch('cliproxy_config.gui.validate_codex_login') as native_validate, \
+                     mock.patch('cliproxy_config.gui.switch_codex_login') as native_switch:
+                    App._switch_login(app, mode)
+                validate.assert_not_called()
+                switch.assert_not_called()
+                native_validate.assert_not_called()
+                native_switch.assert_not_called()
+                app._run.assert_not_called()
+                self.assertIn('只保留最近导入的来源', app._error.call_args.args[0])
+
+    def test_api_export_protects_authoritative_files_outside_profile(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app, client = self.legacy_import_app(root, payload)
+            app.export_encrypted, app.preferences = self.Variable(False), {}
+            app._initial_directory = mock.Mock(return_value=str(root))
+            authority = root / 'authority/models.json'
+            with mock.patch('cliproxy_config.gui.filedialog.asksaveasfilename', return_value=str(authority)), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.api_protected_files', return_value={authority}) as protected, \
+                 mock.patch('cliproxy_config.gui.protected_agent_files') as native:
+                App._export(app)
+            protected.assert_called_once_with(client)
+            native.assert_not_called()
+            app._error.assert_called_once_with('不能用导出文件覆盖客户端配置。')
+            app._run.assert_not_called()
+
+    def test_result_titles_keep_captured_client_name_for_success_failure_and_skips(self):
+        from cliproxy_config.agents import prepare_import
+        with tempfile.TemporaryDirectory() as folder:
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app, client = self.legacy_import_app(Path(folder).resolve(), payload)
+            app.result_window, app.result_tree = mock.Mock(), mock.Mock()
+            app.result_window.winfo_exists.return_value = True
+            app.result_tree.get_children.return_value = ()
+            app.result_summary, app.result_detail = self.Variable(), self.Variable()
+            plan = prepare_import('codex', payload)
+            for result, error in ((plan, None), (plan, 'fixture failure'), (SimpleNamespace(accepted=(), skipped=()), None)):
+                with self.subTest(error=error, accepted=bool(result.accepted)):
+                    App._show_import_result(app, 'codex', result, error=error, target_label=API_TARGET_LABEL,
+                        directory=client.directory, client_name='Codex API（原有入口）')
+                    self.assertIn('Codex API（原有入口）', app.result_window.title.call_args.args[0])
+                    self.assertIn('当前客户端：Codex API（原有入口）', app.result_summary.get())
+                    replacement = '已替换此客户端原来的来源、模型和密钥，只保留本次导入。'
+                    self.assertEqual(replacement in app.result_summary.get(), bool(result.accepted) and not error)
+            App._show_import_result(app, 'codex', plan, target_label=AGENTS['codex'].label,
+                directory=Path(folder).resolve() / 'official', client_name='')
+            self.assertNotIn(replacement, app.result_summary.get())
+
+    def test_api_target_rejects_an_unverified_or_official_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            official, api = (Path(folder).resolve() / name for name in ('official', 'api'))
+            app = self.client_app(official)
+            App._api_client_ready(app, SimpleNamespace(available=True, directory=api, notes=()))
+            app.directory.set(str(official))
+            with self.assertRaises(ConfigError):
+                app._target()
+            app._api_client.directory = official
+            with self.assertRaises(ConfigError):
+                app._target()
+
+    def test_export_cannot_overwrite_inactive_magpie_claude_profile(self):
+        from cliproxy_config.agents import agent_files
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder).resolve()
+            app = SimpleNamespace(busy=False, _payload=mock.Mock(return_value={}),
+                export_encrypted=self.Variable(False), preferences={}, _initial_directory=mock.Mock(return_value=str(directory)),
+                agent=self.Variable(AGENTS['claude'].label),
+                _agent_id=mock.Mock(return_value='claude'), _target=mock.Mock(return_value=directory),
+                _error=mock.Mock(), _run=mock.Mock())
+            destination = directory / agent_files('claude', 'magpie')[0]
+            with mock.patch('cliproxy_config.gui.filedialog.asksaveasfilename', return_value=str(destination)):
+                App._export(app)
+            app._error.assert_called_once_with('不能用导出文件覆盖客户端配置。')
+            app._run.assert_not_called()
+
+    def test_client_creation_uses_single_worker_and_always_requests_new_instance(self):
+        app = self.client_app(Path('/fixture/official'))
+        app.busy, app._run = False, mock.Mock()
+        with mock.patch('cliproxy_config.gui.create_codex_api') as create:
+            App._create_api_client(app)
+            create.assert_not_called()
+            app._run.call_args.args[0]()
+        create.assert_called_once_with(new_instance=True, base_directory=Path('/fixture/official'))
+        app._run.assert_called_once()
+
+    def test_relocating_application_updates_only_the_selected_client(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app, client = self.opening_api_app(Path(folder).resolve())
+            application = Path('/fixture/Codex.app')
+            with mock.patch('cliproxy_config.gui.create_codex_api') as create:
+                App._create_api_client(app, application)
+                app._run.call_args.args[0]()
+            create.assert_called_once_with(client=client, application=application)
+
+    def numbered_client(self, root, number, *, available=True):
+        return SimpleNamespace(client_id=f'fixture-{number}', name=f'Codex API{number}',
+            directory=root / f'api-{number}', launcher=root / f'Codex API{number}.app',
+            available=available, installed=True, managed=True, legacy=False, notes=())
+
+    def test_multiple_clients_are_listed_without_implicit_selection_or_creation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            app = self.client_app(root / 'official')
+            clients = tuple(self.numbered_client(root, n) for n in (1, 2, 3))
+            with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=clients), \
+                 mock.patch('cliproxy_config.gui.create_codex_api') as create:
+                App._discover_api_client(app)
+                app._run.call_args.args[1](app._run.call_args.args[0]())
+            self.assertIsNone(app._api_client)
+            self.assertEqual(app.api_client_choice.get(), '')
+            self.assertEqual(tuple(app._api_client_choices), ('Codex API1', 'Codex API2', 'Codex API3'))
+            self.assertEqual(app.directory.get(), '')
+            self.assertEqual(app.agent.get(), API_TARGET_LABEL)
+            self.assertEqual(app._original_codex_directory, str(root / 'official'))
+            self.assertIn('请选择', app.status.get())
+            create.assert_not_called()
+
+    def test_client_selection_binds_its_directory_and_keeps_original_target_separate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            app = self.client_app(root / 'official')
+            first, second = (self.numbered_client(root, n) for n in (1, 2))
+            app._set_api_clients((first, second))
+            app.api_client_choice.set('Codex API2')
+            app._api_client_changed()
+            self.assertIs(app._api_client, second)
+            self.assertEqual(app._target(), second.directory)
+            self.assertEqual(app.preferences['api_client_id'], second.client_id)
+            app.agent.set(AGENTS['codex'].label)
+            App._agent_changed(app)
+            self.assertEqual(app.directory.get(), str(root / 'official'))
+            app.agent.set(API_TARGET_LABEL)
+            App._agent_changed(app)
+            self.assertEqual(app._target(), second.directory)
+
+    def test_saved_client_id_selects_only_that_instance_or_requires_a_new_choice(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            first, second = (self.numbered_client(root, n) for n in (1, 2))
+            for saved, expected in ((second.client_id, second), ('fixture-missing', None)):
+                with self.subTest(saved=saved):
+                    app = self.client_app(root / 'official')
+                    app.preferences['api_client_id'] = saved
+                    with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=(first, second)):
+                        App._discover_api_client(app)
+                        app._run.call_args.args[1](app._run.call_args.args[0]())
+                    self.assertIs(app._api_client, expected)
+                    if expected is None:
+                        self.assertIn('未切换到其他客户端', app.status.get())
+                        self.assertEqual(app.directory.get(), '')
+
+    def test_import_with_multiple_unselected_clients_never_creates_or_commits(self):
+        for source in ('cliproxyapi', 'magpie'):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                    [model_row('claude-fixture')], 'claude-fixture', source=source)
+                app = self.api_import_app(root / 'official', payload)
+                clients = tuple(self.numbered_client(root, n) for n in (1, 2))
+                with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=clients), \
+                     mock.patch('cliproxy_config.gui.create_codex_api') as create, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import') as prepare, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import') as commit:
+                    app._apply()
+                self.assertIsNone(app._api_client)
+                self.assertEqual(app.directory.get(), '')
+                self.assertEqual(len(app._api_client_choices), 2)
+                self.assertIn('请选择', app.status.get())
+                create.assert_not_called()
+                prepare.assert_not_called()
+                commit.assert_not_called()
+
+    def test_unavailable_selected_instance_cannot_fall_back_or_create_another(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app = self.api_import_app(root / 'official', payload)
+            selected = self.numbered_client(root, 2, available=False)
+            app._api_client_ready(selected)
+            with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients',
+                            return_value=(self.numbered_client(root, 1),)), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.refresh_api_client', return_value=selected) as refresh, \
+                 mock.patch('cliproxy_config.gui.create_codex_api') as create:
+                app._apply()
+            refresh.assert_called_once_with(selected)
+            create.assert_not_called()
+            self.assertIs(app._api_client, selected)
+            self.assertEqual(app.directory.get(), str(selected.directory))
+            app._error.assert_called_once()
+
+    def test_each_new_client_click_requests_another_numbered_instance(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app = self.api_import_app(root / 'official', payload)
+            clients = tuple(self.numbered_client(root, n) for n in (1, 2, 3))
+            with mock.patch('cliproxy_config.gui.create_codex_api', side_effect=clients) as create, \
+                 mock.patch('cliproxy_config.gui.launch_codex_api') as launch:
+                for _ in clients:
+                    App._create_api_client(app)
+            self.assertEqual(create.call_args_list, [mock.call(new_instance=True, base_directory=root / 'official')] * 3)
+            self.assertIs(app._api_client, clients[2])
+            self.assertEqual(app.api_client_choice.get(), 'Codex API3')
+            self.assertEqual(len(app._api_client_choices), 3)
+            launch.assert_not_called()
+            app._show_import_result.assert_not_called()
+
+    def test_relocation_without_selection_never_creates_a_new_client(self):
+        app = self.client_app(Path('/fixture/official'))
+        with mock.patch('cliproxy_config.gui.create_codex_api') as create, \
+             mock.patch('cliproxy_config.gui.filedialog.askdirectory') as choose:
+            App._choose_codex_application(app)
+            App._create_api_client(app, Path('/fixture/Codex.app'))
+        create.assert_not_called()
+        choose.assert_not_called()
+        app._run.assert_not_called()
+        self.assertEqual(app._error.call_count, 2)
+
+    def test_relocation_dialog_cannot_apply_to_a_changed_client_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            app, _ = self.opening_api_app(root)
+            first, second = (self.numbered_client(root, n) for n in (1, 2))
+            app._api_client_ready(first)
+            app._create_api_client = mock.Mock()
+
+            def select(**options):
+                app._api_client_ready(second)
+                return '/fixture/Codex.app'
+
+            with mock.patch('cliproxy_config.gui.sys.platform', 'darwin'), \
+                 mock.patch('cliproxy_config.gui.filedialog.askdirectory', side_effect=select):
+                App._choose_codex_application(app)
+            app._create_api_client.assert_not_called()
+            self.assertIs(app._api_client, second)
+            self.assertIn('选择已改变', app._error.call_args.args[0])
+
+    def test_refresh_completion_cannot_replace_a_selection_made_after_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            app = self.client_app(root / 'official')
+            first, second = (self.numbered_client(root, n) for n in (1, 2))
+            app._api_client_ready(first)
+            with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=(first, second)), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.refresh_api_client', return_value=first):
+                App._discover_api_client(app)
+                result = app._run.call_args.args[0]()
+                app._api_client_ready(second)
+                app._run.call_args.args[1](result)
+            self.assertIs(app._api_client, second)
+            self.assertEqual(app.directory.get(), str(second.directory))
+            self.assertEqual(app.api_client_choice.get(), 'Codex API2')
+
+    def test_new_client_completion_cannot_replace_a_selection_made_after_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            app = self.client_app(root / 'official')
+            first, second, created = (self.numbered_client(root, n) for n in (1, 2, 3))
+            app._api_client_ready(first)
+            with mock.patch('cliproxy_config.gui.create_codex_api', return_value=created):
+                App._create_api_client(app)
+                result = app._run.call_args.args[0]()
+                app._api_client_ready(second)
+                app._run.call_args.args[1](result)
+            self.assertIs(app._api_client, second)
+            self.assertEqual(app.directory.get(), str(second.directory))
+            self.assertIn('Codex API3', app._api_client_choices)
+
+    def test_preview_keeps_captured_target_and_client_identity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app = self.api_import_app(root / 'official', payload)
+            first, second = (self.numbered_client(root, n) for n in (1, 2))
+            app._api_client_ready(first)
+            app.preview, app.preview_window = mock.Mock(), mock.Mock()
+
+            def preview(client, content):
+                app._api_client_ready(second)
+                app.agent.set(AGENTS['codex'].label)
+                return 'masked preview'
+
+            with mock.patch('cliproxy_config.gui.api_client_facade.preview_api_client', side_effect=preview) as render:
+                App._preview(app)
+            render.assert_called_once_with(first, payload)
+            app.preview_window.title.assert_not_called()
+            app.preview.insert.assert_not_called()
+            self.assertIn('未显示旧目标的预览', app.status.get())
+
+    def test_selected_unavailable_client_still_targets_api_instead_of_original(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            app = self.client_app(root / 'official')
+            client = self.numbered_client(root, 2, available=False)
+            app._set_api_clients((client,))
+            app.api_client_choice.set('Codex API2（不可用）')
+            app._api_client_changed()
+            self.assertEqual(app.agent.get(), API_TARGET_LABEL)
+            self.assertIs(app._api_client, client)
+            self.assertEqual(app.directory.get(), str(client.directory))
+            self.assertEqual(app._original_codex_directory, str(root / 'official'))
+            with self.assertRaises(ConfigError):
+                app._target()
+
+    def test_import_completion_keeps_captured_instance_and_does_not_change_new_selection(self):
+        from cliproxy_config.agents import prepare_import
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('gpt-image-1'), model_row('claude-fixture')], 'gpt-image-1')
+            app = self.api_import_app(root / 'official', payload)
+            first, second = (self.numbered_client(root, n) for n in (1, 2))
+            app._api_client_ready(first)
+            app._run = mock.Mock()
+            prepared = SimpleNamespace(client=first, directory=first.directory,
+                plan=prepare_import('codex', payload), recovered=False)
+            self.assertTrue(prepared.plan.default_changed)
+            with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import', return_value=prepared), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import', return_value=None) as commit:
+                app._apply()
+                worker, done = app._run.call_args.args[:2]
+                done(worker())
+                worker, done = app._run.call_args.args[:2]
+                app._api_client_ready(second)
+                app.model.set('second-current-model')
+                done(worker())
+            commit.assert_called_once_with(prepared, None, backup=False, backup_path=None)
+            self.assertIs(app._api_client, second)
+            self.assertEqual(app.directory.get(), str(second.directory))
+            self.assertEqual(app.model.get(), 'second-current-model')
+            self.assertEqual(app._show_import_result.call_args.kwargs['client_name'], 'Codex API1')
+            self.assertEqual(app._show_import_result.call_args.kwargs['directory'], first.directory)
+
+    def test_preparation_completion_cannot_resume_import_after_client_selection_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app = self.api_import_app(root / 'official', payload)
+            prepared_client, selected_client = (self.numbered_client(root, n) for n in (1, 2))
+            app._run, app._apply = mock.Mock(), mock.Mock()
+            with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=()), \
+                 mock.patch('cliproxy_config.gui.create_codex_api', return_value=prepared_client):
+                app._prepare_api_import()
+                result = app._run.call_args.args[0]()
+                app._api_client_ready(selected_client)
+                app._run.call_args.args[1](result)
+            self.assertIs(app._api_client, selected_client)
+            self.assertIn('Codex API1', app._api_client_choices)
+            self.assertEqual(app.directory.get(), str(selected_client.directory))
+            app._apply.assert_not_called()
+
+    def test_open_completion_never_rebinds_a_newly_selected_instance(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            app, _ = self.opening_api_app(root)
+            first, second = (self.numbered_client(root, n) for n in (1, 2))
+            app._api_client_ready(first)
+            with mock.patch('cliproxy_config.gui.api_client_facade.refresh_api_client', return_value=first), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.validate_api_client'), \
+                 mock.patch('cliproxy_config.gui.launch_codex_api') as launch:
+                App._open_api_client(app)
+                worker, done = app._run.call_args.args[:2]
+                app._api_client_ready(second)
+                done(worker())
+            launch.assert_called_once_with(first)
+            self.assertIs(app._api_client, second)
+            self.assertEqual(app.directory.get(), str(second.directory))
+            self.assertIn('Codex API1', app.status.get())
+
+    def test_restore_completion_reports_captured_instance_after_selection_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                [model_row('claude-fixture')], 'claude-fixture')
+            app = self.api_import_app(root / 'official', payload)
+            first, second = (self.numbered_client(root, n) for n in (1, 2))
+            app._api_client_ready(first)
+            app._run, app._initial_directory = mock.Mock(), mock.Mock(return_value=str(root))
+            app._backup_location.return_value = root / 'before-restore.cproxybackup'
+            prepared = object()
+            with mock.patch('cliproxy_config.gui.filedialog.askopenfilename', return_value=str(root / 'chosen.cproxybackup')), \
+                 mock.patch('cliproxy_config.gui.read_bytes', return_value=b'fixture'), \
+                 mock.patch('cliproxy_config.gui.is_encrypted', return_value=False), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_restore', return_value=prepared) as prepare, \
+                 mock.patch('cliproxy_config.gui.api_client_facade.commit_api_restore', return_value=root / 'saved') as commit:
+                App._restore(app)
+                worker, done = app._run.call_args.args[:2]
+                done(worker())
+                worker, done = app._run.call_args.args[:2]
+                app._api_client_ready(second)
+                done(worker())
+            prepare.assert_called_once_with(first, b'fixture', None)
+            commit.assert_called_once_with(prepared, None, backup_path=root / 'before-restore.cproxybackup')
+            self.assertIs(app._api_client, second)
+            self.assertEqual(app.directory.get(), str(second.directory))
+            self.assertIn('Codex API1 恢复完成', app.status.get())
+
+    def deletion_app(self, root):
+        payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+            [model_row('claude-fixture')], 'claude-fixture')
+        app = self.api_import_app(root / 'official', payload)
+        first, second = (self.numbered_client(root, n) for n in (1, 2))
+        app._api_client_ready(first)
+        app._set_api_clients((first, second))
+        plan = SimpleNamespace(client=first, client_id=first.client_id, name=first.name,
+            kind='managed', scope_summary='固定删除范围', needs_quit=False, running_pids=(), keep_history=False)
+        result = SimpleNamespace(client_id=first.client_id, name=first.name,
+            moved_count=3, retained_count=0, notes=('已移入受限撤销区。',), recoverable=True)
+        return app, first, second, plan, result
+
+    def test_deletion_requires_api_target_and_a_specific_selection(self):
+        app = self.client_app(Path('/fixture/official'))
+        with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete') as prepare:
+            App._delete_api_client(app)
+            app.agent.set(API_TARGET_LABEL)
+            App._delete_api_client(app)
+            app.busy = True
+            App._delete_api_client(app)
+        prepare.assert_not_called()
+        app._run.assert_not_called()
+        self.assertEqual(app._error.call_count, 2)
+
+    def test_delete_cancel_keeps_client_and_shows_the_complete_scope_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app, first, second, plan, result = self.deletion_app(Path(folder).resolve())
+            with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete', return_value=plan) as prepare, \
+                 mock.patch('cliproxy_config.gui.api_client_facade.preview_api_delete',
+                            return_value='内容移入受限撤销区，应用内没有恢复按钮。'), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.commit_api_delete') as commit, \
+                 mock.patch('cliproxy_config.gui.messagebox.askyesno', return_value=False) as confirm:
+                App._delete_api_client(app)
+            prepare.assert_called_once_with(first, keep_history=False)
+            commit.assert_not_called()
+            confirm.assert_called_once()
+            message = confirm.call_args.args[1]
+            for text in (first.name, '入口', '专属 API 配置', '聊天记录与项目列表',
+                         '项目源码', '配置助手源码', '原 ChatGPT', '共享通用配置', '规则', '技能',
+                         '其他客户端', '受限撤销区', '无法在本程序内撤销'):
+                self.assertIn(text, message)
+            self.assertEqual(confirm.call_args.kwargs['default'], 'no')
+            self.assertIs(app._api_client, first)
+            self.assertEqual(app.directory.get(), str(first.directory))
+            self.assertEqual(app.preferences['api_client_id'], first.client_id)
+            self.assertEqual(app.selection.selected, {'claude-fixture'})
+            self.assertEqual(app._run.call_count, 1)
+
+    def test_delete_commits_the_prepared_plan_and_clears_only_its_binding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            app, first, second, plan, result = self.deletion_app(root)
+            with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete', return_value=plan), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.preview_api_delete', return_value='固定安全预览'), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.commit_api_delete', return_value=result) as commit, \
+                 mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=(second,)), \
+                 mock.patch('cliproxy_config.gui.messagebox.askyesno', return_value=True):
+                App._delete_api_client(app)
+            commit.assert_called_once_with(plan)
+            self.assertEqual(app._run.call_count, 2)
+            self.assertFalse(app.busy)
+            self.assertIsNone(app._api_client)
+            self.assertEqual(app.agent.get(), API_TARGET_LABEL)
+            self.assertEqual(app.directory.get(), '')
+            self.assertEqual(app.api_client_choice.get(), '')
+            self.assertEqual(tuple(app._api_client_choices), (second.name,))
+            self.assertNotIn('api_client_id', app.preferences)
+            self.assertTrue(app.preferences['api_client_selection_required'])
+            self.assertTrue(app._api_selection_required)
+            self.assertIsNone(app._choose_api_client((second,)))
+            self.assertEqual(app._original_codex_directory, str(root / 'official'))
+            self.assertEqual(app.selection.selected, {'claude-fixture'})
+            app._clear_preview.assert_called_once()
+            self.assertIn('受限撤销区', app.status.get())
+
+    def test_running_client_or_task_blocks_delete_without_confirmation_or_killing(self):
+        for needs_quit, pids in ((True, ()), (False, (12345,))):
+            with self.subTest(needs_quit=needs_quit, has_pid=bool(pids)), tempfile.TemporaryDirectory() as folder:
+                app, first, second, plan, result = self.deletion_app(Path(folder).resolve())
+                plan.needs_quit, plan.running_pids = needs_quit, pids
+                with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete', return_value=plan), \
+                     mock.patch('cliproxy_config.gui.api_client_facade.preview_api_delete', return_value='固定安全预览'), \
+                     mock.patch('cliproxy_config.gui.api_client_facade.commit_api_delete') as commit, \
+                     mock.patch('cliproxy_config.gui.messagebox.askyesno') as confirm:
+                    App._delete_api_client(app)
+                commit.assert_not_called()
+                confirm.assert_not_called()
+                self.assertIs(app._api_client, first)
+                self.assertIn('先完全退出所选客户端', app._error.call_args.args[0])
+                self.assertNotIn('12345', app._error.call_args.args[0])
+
+    def test_delete_prepare_or_commit_failure_keeps_binding_and_preferences(self):
+        for phase in ('prepare', 'commit'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as folder:
+                app, first, second, plan, result = self.deletion_app(Path(folder).resolve())
+                failure = ConfigError('客户端状态已变化，请重新核对。')
+                with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete',
+                                side_effect=failure if phase == 'prepare' else None, return_value=plan), \
+                     mock.patch('cliproxy_config.gui.api_client_facade.preview_api_delete', return_value='固定安全预览'), \
+                     mock.patch('cliproxy_config.gui.api_client_facade.commit_api_delete', side_effect=failure), \
+                     mock.patch('cliproxy_config.gui.messagebox.askyesno', return_value=True):
+                    App._delete_api_client(app)
+                self.assertIs(app._api_client, first)
+                self.assertEqual(app.directory.get(), str(first.directory))
+                self.assertEqual(app.preferences['api_client_id'], first.client_id)
+                self.assertFalse(app._api_selection_required)
+                self.assertIn('当前选择保持不变', app._error.call_args.args[0])
+                self.assertIn(str(failure), app._error.call_args.args[0])
+
+    def test_delete_refuses_a_plan_for_another_client(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app, first, second, plan, result = self.deletion_app(Path(folder).resolve())
+            plan.client_id = second.client_id
+            with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete', return_value=plan), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.preview_api_delete', return_value='固定安全预览'), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.commit_api_delete') as commit, \
+                 mock.patch('cliproxy_config.gui.messagebox.askyesno') as confirm:
+                App._delete_api_client(app)
+            commit.assert_not_called()
+            confirm.assert_not_called()
+            self.assertIs(app._api_client, first)
+            self.assertIn('身份不一致', app._error.call_args.args[0])
+
+    def test_delete_preparation_cannot_confirm_after_selection_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app, first, second, plan, result = self.deletion_app(Path(folder).resolve())
+            app._run = mock.Mock()
+            with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete', return_value=plan), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.preview_api_delete', return_value='固定安全预览'), \
+                 mock.patch('cliproxy_config.gui.messagebox.askyesno') as confirm:
+                App._delete_api_client(app)
+                worker, done = app._run.call_args.args[:2]
+                value = worker()
+                app._api_client_ready(second)
+                done(value)
+            confirm.assert_not_called()
+            self.assertEqual(app._run.call_count, 1)
+            self.assertIs(app._api_client, second)
+            self.assertIn('未删除任何内容', app.status.get())
+
+    def test_delete_confirmation_cannot_commit_after_selection_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app, first, second, plan, result = self.deletion_app(Path(folder).resolve())
+
+            def confirm(*args, **options):
+                app._api_client_ready(second)
+                return True
+
+            with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete', return_value=plan), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.preview_api_delete', return_value='固定安全预览'), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.commit_api_delete') as commit, \
+                 mock.patch('cliproxy_config.gui.messagebox.askyesno', side_effect=confirm):
+                App._delete_api_client(app)
+            commit.assert_not_called()
+            self.assertIs(app._api_client, second)
+
+    def test_delete_completion_never_clears_a_newly_selected_client(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app, first, second, plan, result = self.deletion_app(Path(folder).resolve())
+            app._run = mock.Mock()
+            with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete', return_value=plan), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.preview_api_delete', return_value='固定安全预览'), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.commit_api_delete', return_value=result) as commit, \
+                 mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=(second,)), \
+                 mock.patch('cliproxy_config.gui.messagebox.askyesno', return_value=True):
+                App._delete_api_client(app)
+                worker, done = app._run.call_args.args[:2]
+                done(worker())
+                worker, done = app._run.call_args.args[:2]
+                app._api_client_ready(second)
+                app.last_import_plan, app.last_import_outcome = 'later-plan', 'success'
+                app._clear_preview.reset_mock()
+                done(worker())
+            commit.assert_called_once_with(plan)
+            self.assertIs(app._api_client, second)
+            self.assertEqual(app.directory.get(), str(second.directory))
+            self.assertEqual(app.preferences['api_client_id'], second.client_id)
+            self.assertFalse(app._api_selection_required)
+            self.assertEqual(app.last_import_plan, 'later-plan')
+            app._clear_preview.assert_not_called()
+
+    def test_successful_delete_stays_successful_when_inventory_refresh_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app, first, second, plan, result = self.deletion_app(Path(folder).resolve())
+            result.retained_count = 2
+            with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete', return_value=plan), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.preview_api_delete', return_value='固定安全预览'), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.commit_api_delete', return_value=result), \
+                 mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', side_effect=RuntimeError('fixture-private-detail')), \
+                 mock.patch('cliproxy_config.gui.messagebox.askyesno', return_value=True):
+                App._delete_api_client(app)
+            self.assertIsNone(app._api_client)
+            app._error.assert_not_called()
+            self.assertIn('列表刷新失败', app.status.get())
+            self.assertNotIn('fixture-private-detail', app.status.get())
+            self.assertIn('保留 2 项源码、共享资料或无法确认归属的内容。', app.status.get())
+            self.assertEqual(app.api_client_choice.get(), '')
+
+    def test_deleted_binding_requires_explicit_choice_before_any_further_import(self):
+        for count in (0, 1, 2):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+                    [model_row('claude-fixture')], 'claude-fixture')
+                app = self.api_import_app(root / 'official', payload)
+                app._api_selection_required = True
+                clients = tuple(self.numbered_client(root, n) for n in range(1, count + 1))
+                with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=clients), \
+                     mock.patch('cliproxy_config.gui.create_codex_api') as create, \
+                     mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import') as prepare:
+                    app._apply()
+                create.assert_not_called()
+                prepare.assert_not_called()
+                self.assertIsNone(app._api_client)
+                self.assertEqual(app.directory.get(), '')
+                self.assertIsNone(app._choose_api_client(clients))
+                if clients:
+                    app.api_client_choice.set(clients[0].name)
+                    app._api_client_changed()
+                    self.assertIs(app._api_client, clients[0])
+                    self.assertFalse(app._api_selection_required)
+
+    def test_managed_launcher_dispatches_before_creating_gui(self):
+        with mock.patch('sys.argv', ['fixture', '--codex-api-launch', '/fixture/manifest.json']), \
+             mock.patch('cliproxy_config.codex_api.run_managed_client') as launch, \
+             mock.patch('cliproxy_config.gui.App') as create_gui:
+            main()
+        launch.assert_called_once_with(Path('/fixture/manifest.json'))
+        create_gui.assert_not_called()
+
+    def test_managed_launcher_reports_actionable_failure_without_main_window(self):
+        with mock.patch('sys.argv', ['fixture', '--codex-api-launch', '/fixture/manifest.json']), \
+             mock.patch('cliproxy_config.codex_api.run_managed_client', side_effect=ConfigError('请先导入模型。')), \
+             mock.patch('cliproxy_config.gui.messagebox.showerror') as show_error, \
+             mock.patch('cliproxy_config.gui.App') as create_gui:
+            with self.assertRaises(SystemExit):
+                main()
+        show_error.assert_called_once_with('Codex API 无法启动', '请先导入模型。')
+        create_gui.assert_not_called()
+
+
+class PreparedWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        self.ui_thread = threading.get_ident()
+        helper = SourceAndClientRoutingTests()
+        self.payload = make_connection('https://fixture.invalid/v1', 'fixture-key',
+            [model_row('first'), model_row('second')], 'first')
+        self.app = helper.api_import_app(self.root / 'official', self.payload)
+        self.client = helper.numbered_client(self.root, 1)
+        self.app._api_client_ready(self.client)
+        self.app.selection = ModelSelection()
+        self.app.selection.use_connection(self.payload)
+        self.app._payload_reader = MethodType(App._payload_reader, self.app)
+        self.app._run = mock.Mock()
+        self.app.preview, self.app.preview_window = mock.Mock(), mock.Mock()
+        self.app._initial_directory = mock.Mock(return_value=str(self.root))
+        self.app._backup_location.return_value = self.root / 'before-restore.cproxybackup'
+        ui_thread = self.ui_thread
+
+        class UIValue(ModelTreeProjectionTests.Variable):
+            def get(value):
+                if threading.get_ident() != ui_thread:
+                    raise AssertionError('worker read a Tk value')
+                return super().get()
+
+            def set(value, content):
+                if threading.get_ident() != ui_thread:
+                    raise AssertionError('worker changed a Tk value')
+                super().set(content)
+
+        for name in ('agent', 'directory', 'backup_enabled', 'backup_encrypted', 'status', 'model'):
+            setattr(self.app, name, UIValue(getattr(self.app, name).get()))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def worker_result(self, call=None):
+        worker = (call or self.app._run.call_args).args[0]
+        results, errors = [], []
+
+        def execute():
+            try:
+                results.append(worker())
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=execute)
+        thread.start()
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        if errors:
+            raise errors[0]
+        return results[0]
+
+    def background(self):
+        self.assertNotEqual(threading.get_ident(), self.ui_thread)
+
+    def test_payload_reader_preserves_the_initial_selection_and_imported_options(self):
+        self.payload['provider_settings']['stream_idle_timeout_ms'] = 300000
+        self.app.selection.use_connection(self.payload)
+        reader = self.app._payload_reader()
+        self.app.selection.toggle('first')
+        self.app.selection.default_model = 'second'
+        result = reader()
+        self.assertEqual(result, self.payload)
+        result['catalog']['models'][0]['context_window'] = 1
+        self.assertNotEqual(self.app.selection.gateway.models[0]['codex']['context_window'], 1)
+
+    def test_preview_preparation_is_queued_and_reads_no_tk_values_in_worker(self):
+        def render(client, payload):
+            self.background()
+            self.assertIs(client, self.client)
+            self.assertEqual(payload, self.payload)
+            return 'masked preview'
+
+        with mock.patch('cliproxy_config.gui.api_client_facade.preview_api_client', side_effect=render) as preview:
+            App._preview(self.app)
+            preview.assert_not_called()
+            call = self.app._run.call_args
+            self.assertFalse(call.kwargs['clear_password'])
+            value = self.worker_result(call)
+            call.args[1](value)
+        self.app.preview_window.deiconify.assert_called_once()
+
+    def test_apply_queues_prepare_then_commits_the_captured_selection(self):
+        from cliproxy_config.agents import prepare_import
+        prepared = SimpleNamespace(client=self.client, directory=self.client.directory,
+            plan=prepare_import('codex', self.payload), recovered=False)
+
+        def prepare(client, payload):
+            self.background()
+            self.assertEqual(payload, self.payload)
+            return prepared
+
+        def commit(*args, **options):
+            self.background()
+            return None
+
+        with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import', side_effect=prepare) as inspect, \
+             mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import', side_effect=commit) as write:
+            self.app._apply()
+            inspect.assert_not_called()
+            self.app._backup_location.assert_not_called()
+            self.app.selection.toggle('first')
+            call = self.app._run.call_args
+            value = self.worker_result(call)
+            call.args[1](value)
+            write.assert_not_called()
+            call = self.app._run.call_args
+            call.args[1](self.worker_result(call))
+        write.assert_called_once_with(prepared, None, backup=False, backup_path=None)
+        self.assertEqual(self.app._run.call_count, 2)
+
+    def test_encrypted_restore_reads_and_decrypts_in_workers_and_prompts_on_ui_thread(self):
+        from cliproxy_config.crypto import decode_document
+        content = encrypt({'kind': 'backup', 'files': {}}, PASSWORD).encode()
+        prepared = object()
+
+        def read(*args):
+            self.background()
+            return content
+
+        def password(*args, **options):
+            self.assertEqual(threading.get_ident(), self.ui_thread)
+            return PASSWORD
+
+        def prepare(client, data, secret):
+            self.background()
+            self.assertIs(client, self.client)
+            self.assertEqual(decode_document(data, secret)['kind'], 'backup')
+            return prepared
+
+        with mock.patch('cliproxy_config.gui.filedialog.askopenfilename', return_value=str(self.root / 'chosen.cproxybackup')), \
+             mock.patch('cliproxy_config.gui.read_bytes', side_effect=read), \
+             mock.patch('cliproxy_config.gui.simpledialog.askstring', side_effect=password) as prompt, \
+             mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_restore', side_effect=prepare) as inspect, \
+             mock.patch('cliproxy_config.gui.api_client_facade.commit_api_restore', return_value=self.root / 'saved') as commit:
+            App._restore(self.app)
+            prompt.assert_not_called()
+            call = self.app._run.call_args
+            call.args[1](self.worker_result(call))
+            prompt.assert_called_once()
+            inspect.assert_not_called()
+            call = self.app._run.call_args
+            call.args[1](self.worker_result(call))
+            commit.assert_not_called()
+            call = self.app._run.call_args
+            call.args[1](self.worker_result(call))
+        commit.assert_called_once_with(prepared, PASSWORD, backup_path=self.root / 'before-restore.cproxybackup')
+        self.assertEqual(self.app._run.call_count, 3)
+
+    def test_login_validation_is_queued_before_password_and_backup_dialogs(self):
+        self.app.agent.set(AGENTS['codex'].label)
+        self.app.directory.set(str(self.root / 'official'))
+        self.app.backup_enabled.set(True)
+        self.app.backup_encrypted.set(True)
+        self.app._password.return_value = PASSWORD
+
+        def validate(*args):
+            self.background()
+
+        with mock.patch('cliproxy_config.gui.validate_codex_login', side_effect=validate) as inspect, \
+             mock.patch('cliproxy_config.gui.switch_codex_login', return_value=None) as commit:
+            App._switch_login(self.app, 'oauth')
+            inspect.assert_not_called()
+            self.app._password.assert_not_called()
+            self.app._backup_location.assert_not_called()
+            call = self.app._run.call_args
+            call.args[1](self.worker_result(call))
+            self.app._password.assert_called_once_with('设置备份密码')
+            commit.assert_not_called()
+            call = self.app._run.call_args
+            call.args[1](self.worker_result(call))
+        commit.assert_called_once_with(self.root / 'official', 'oauth', PASSWORD,
+            backup=True, backup_path=self.root / 'before-restore.cproxybackup')
+
+    def test_changed_target_after_prepare_never_asks_for_password_or_commits(self):
+        from cliproxy_config.agents import prepare_import
+        self.app.backup_enabled.set(True)
+        self.app.backup_encrypted.set(True)
+        prepared = SimpleNamespace(client=self.client, directory=self.client.directory,
+            plan=prepare_import('codex', self.payload), recovered=False)
+        with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import', return_value=prepared), \
+             mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import') as commit:
+            self.app._apply()
+            call = self.app._run.call_args
+            result = self.worker_result(call)
+            other = SourceAndClientRoutingTests().numbered_client(self.root, 2)
+            self.app._api_client_ready(other)
+            call.args[1](result)
+        self.app._password.assert_not_called()
+        self.app._backup_location.assert_not_called()
+        commit.assert_not_called()
+        self.assertEqual(self.app._run.call_count, 1)
+
+    def test_encrypted_restore_failure_after_password_never_backs_up_or_commits(self):
+        content = encrypt({'kind': 'backup', 'files': {}}, PASSWORD).encode()
+        with mock.patch('cliproxy_config.gui.filedialog.askopenfilename', return_value=str(self.root / 'chosen.cproxybackup')), \
+             mock.patch('cliproxy_config.gui.read_bytes', return_value=content), \
+             mock.patch('cliproxy_config.gui.simpledialog.askstring', return_value=PASSWORD), \
+             mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_restore', side_effect=ConfigError('备份无法使用。')), \
+             mock.patch('cliproxy_config.gui.api_client_facade.commit_api_restore') as commit:
+            App._restore(self.app)
+            call = self.app._run.call_args
+            call.args[1](self.worker_result(call))
+            with self.assertRaisesRegex(ConfigError, '备份无法使用'):
+                self.worker_result()
+        self.app._backup_location.assert_not_called()
+        commit.assert_not_called()
+        self.assertEqual(self.app._run.call_count, 2)
+
+    def test_first_client_creation_reuses_the_captured_payload(self):
+        from cliproxy_config.agents import prepare_import
+        self.app._api_client = None
+        self.app.directory.set('')
+        self.app.preferences.pop('api_client_id', None)
+        prepared = SimpleNamespace(client=self.client, directory=self.client.directory,
+            plan=prepare_import('codex', self.payload), recovered=False)
+        with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=()), \
+             mock.patch('cliproxy_config.gui.create_codex_api', return_value=self.client), \
+             mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import', return_value=prepared) as inspect, \
+             mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import', return_value=None):
+            self.app._apply()
+            call = self.app._run.call_args
+            call.args[1](self.worker_result(call))
+            call = self.app._run.call_args
+            value = self.worker_result(call)
+            self.app.selection.toggle('first')
+            call.args[1](value)
+            call = self.app._run.call_args
+            call.args[1](self.worker_result(call))
+            call = self.app._run.call_args
+            call.args[1](self.worker_result(call))
+        inspect.assert_called_once_with(self.client, self.payload)
+
+    def test_polling_adds_only_three_checks_before_the_existing_80ms_schedule(self):
+        Variable = ModelTreeProjectionTests.Variable
+        callbacks, delays, targets = [], [], []
+
+        def after(delay, callback):
+            delays.append(delay)
+            callbacks.append(callback)
+
+        app = SimpleNamespace(busy=False, widgets=[], status=Variable(), password=Variable(),
+            confirm=Variable(), progress=mock.Mock(), after=after)
+        done = mock.Mock()
+
+        class DeferredThread:
+            def __init__(self, *, target, daemon):
+                targets.append(target)
+
+            def start(self):
+                pass
+
+        with mock.patch('cliproxy_config.gui.threading.Thread', DeferredThread):
+            App._run(app, lambda: 'ready', done, 'pending')
+            App._run(app, mock.Mock(), mock.Mock(), 'second task must not start')
+            self.assertEqual(len(targets), 1)
+            for _ in range(5):
+                callbacks.pop(0)()
+            self.assertEqual(delays, [8, 16, 24, 32, 80, 80])
+            targets[0]()
+            callbacks.pop(0)()
+        done.assert_called_once_with('ready')
+        self.assertFalse(app.busy)
+
+    def test_intermediate_run_preserves_password_and_final_run_clears_it(self):
+        Variable = ModelTreeProjectionTests.Variable
+        callbacks = []
+        app = SimpleNamespace(busy=False, widgets=[], status=Variable(), password=Variable(PASSWORD),
+            confirm=Variable(PASSWORD), progress=mock.Mock(), _error=mock.Mock(),
+            after=lambda delay, callback: callbacks.append(callback))
+
+        class ImmediateThread:
+            def __init__(self, *, target, daemon):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        with mock.patch('cliproxy_config.gui.threading.Thread', ImmediateThread):
+            App._run(app, lambda: None, mock.Mock(), 'prepare', clear_password=False)
+            callbacks.pop(0)()
+            self.assertEqual(app.password.get(), PASSWORD)
+            self.assertEqual(app.confirm.get(), PASSWORD)
+            def failed_prepare():
+                raise ConfigError('准备失败。')
+            App._run(app, failed_prepare, mock.Mock(), 'prepare', clear_password=False)
+            callbacks.pop(0)()
+            app._error.assert_called_once_with('准备失败。')
+            self.assertEqual(app.password.get(), PASSWORD)
+            self.assertEqual(app.confirm.get(), PASSWORD)
+            App._run(app, lambda: None, mock.Mock(), 'commit')
+            callbacks.pop(0)()
+        self.assertEqual(app.password.get(), '')
+        self.assertEqual(app.confirm.get(), '')
 
 
 class DesktopFlowTests(unittest.TestCase):
@@ -283,6 +1861,99 @@ class DesktopFlowTests(unittest.TestCase):
             time.sleep(.01)
         self.app.update()
         self.assertFalse(self.app.busy)
+
+    def test_startup_inventory_lists_concrete_targets_without_selecting_or_creating(self):
+        from cliproxy_config.codex_api import ClientStatus
+        clients = tuple(ClientStatus(directory=self.root / f'api-{n}', launcher=self.root / f'Codex API{n}.app',
+            available=True, installed=True, managed=True, name=f'Codex API{n}', client_id=f'fixture-{n}')
+            for n in (1, 2))
+        original = self.app.directory.get()
+        with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=clients), \
+             mock.patch('cliproxy_config.gui.create_codex_api') as create, \
+             mock.patch('cliproxy_config.gui.launch_codex_api') as launch:
+            self.app._load_api_target_choices()
+            self.complete()
+        self.assertIn('Codex API1', self.app.agent_combo.cget('values'))
+        self.assertIn('Codex API2', self.app.agent_combo.cget('values'))
+        self.assertEqual(self.app.agent_combo.get(), AGENTS['codex'].label)
+        self.assertEqual(self.app.directory.get(), original)
+        self.assertIsNone(self.app._api_client)
+        create.assert_not_called()
+        launch.assert_not_called()
+        self.error.assert_not_called()
+
+    def test_concrete_target_and_client_selectors_bind_the_same_instance(self):
+        from cliproxy_config.codex_api import ClientStatus
+        first, second = tuple(ClientStatus(directory=self.root / f'api-{n}', launcher=self.root / f'Codex API{n}.app',
+            available=True, installed=True, managed=True, name=f'Codex API{n}', client_id=f'fixture-{n}')
+            for n in (1, 2))
+        original = self.app.directory.get()
+        self.app._set_api_clients((first, second))
+        self.app.agent_combo.set('Codex API2')
+        self.app.agent_combo.event_generate('<<ComboboxSelected>>')
+        self.assertEqual(self.app._target(), second.directory)
+        self.assertIs(self.app._api_client, second)
+        self.assertEqual(self.app.api_client_combo.get(), 'Codex API2')
+        self.assertEqual(self.app.agent_combo.get(), 'Codex API2')
+        self.app.api_client_combo.set('Codex API1')
+        self.app.api_client_combo.event_generate('<<ComboboxSelected>>')
+        self.assertEqual(self.app._target(), first.directory)
+        self.assertEqual(self.app.agent_combo.get(), 'Codex API1')
+        self.app.agent_combo.set(AGENTS['codex'].label)
+        self.app.agent_combo.event_generate('<<ComboboxSelected>>')
+        self.assertEqual(self.app.directory.get(), original)
+        self.assertEqual(str(self.app.directory_entry.cget('state')), 'normal')
+        self.error.assert_not_called()
+
+    @unittest.skipIf(os.name == 'nt', 'macOS bundle fixtures')
+    def test_concrete_api2_target_writes_only_its_real_fixture_profile_for_both_sources(self):
+        import test_codex_api as fixtures
+        fixture = fixtures.CodexAPITests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        fixture.app()
+        first, second = (fixture.create(new_instance=True) for _ in range(2))
+        first_config = (first.directory / 'config.toml').read_bytes()
+        self.app._set_api_clients((first, second))
+        self.app.agent_combo.set('Codex API2')
+        self.app.agent_combo.event_generate('<<ComboboxSelected>>')
+        self.app.backup_enabled.set(False)
+        for source in ('cliproxyapi', 'magpie'):
+            with self.subTest(source=source):
+                payload = make_connection('https://fixture.invalid/v1', 'fixture-key-' + source,
+                    [model_row('gpt-fixture-' + source)], 'gpt-fixture-' + source, source=source)
+                self.app.selection.use_connection(payload)
+                self.app._render_models()
+                self.app._select_all(True)
+                self.app._apply()
+                self.complete()
+                config = (second.directory / 'config.toml').read_text()
+                self.assertIn('gpt-fixture-' + source, config)
+                self.assertEqual((first.directory / 'config.toml').read_bytes(), first_config)
+                self.assertEqual(self.app.agent_combo.get(), 'Codex API2')
+                self.assertIn('Codex API2', self.app.result_summary.get())
+                self.assertEqual(self.app.last_import_outcome, 'success')
+        self.assertNotIn('gpt-fixture-cliproxyapi', config)
+        self.error.assert_not_called()
+
+    def test_missing_or_busy_target_selection_never_rebinds_another_client(self):
+        from cliproxy_config.codex_api import ClientStatus
+        first, second = tuple(ClientStatus(directory=self.root / f'api-{n}', launcher=self.root / f'Codex API{n}.app',
+            available=True, installed=True, managed=True, name=f'Codex API{n}', client_id=f'fixture-{n}')
+            for n in (1, 2))
+        self.app._set_api_clients((first, second))
+        self.app._api_client_ready(first)
+        self.app.busy = True
+        self.app.agent_combo.set('Codex API2')
+        self.app.agent_combo.event_generate('<<ComboboxSelected>>')
+        self.app.busy = False
+        self.assertEqual(self.app.agent_combo.get(), 'Codex API1')
+        self.assertIs(self.app._api_client, first)
+        self.app.agent_combo.set('Codex API3')
+        self.app.agent_combo.event_generate('<<ComboboxSelected>>')
+        self.assertEqual(self.app.agent_combo.get(), 'Codex API1')
+        self.assertIs(self.app._api_client, first)
+        self.error.assert_called_once()
 
     def fetch(self):
         self.app.url.set('https://fixture.invalid/management.html#/')
@@ -337,6 +2008,7 @@ class DesktopFlowTests(unittest.TestCase):
                 self.app.agent.set(definition.label)
                 self.app.directory.set(str(directory))
                 self.app._preview()
+                self.complete()
                 self.assertNotIn('fixture-key', self.app.preview.get('1.0', 'end'))
                 self.app.password.set(PASSWORD)
                 self.app.confirm.set(PASSWORD)
@@ -362,15 +2034,156 @@ class DesktopFlowTests(unittest.TestCase):
         fetch.assert_not_called()
         self.assertEqual(self.app._payload(), payload)
         self.app._preview()
+        self.complete()
         self.assertNotIn('fixture-key', self.app.preview.get('1.0', 'end'))
         self.app._source_changed()
         self.assertIsNone(self.app.selection.imported_payload)
         self.error.assert_not_called()
 
+    def test_imported_magpie_node_updates_source_and_preserves_selected_models(self):
+        import json
+        payload = make_connection('http://127.0.0.1:3425/v1', 'fixture-magpie-key',
+            [model_row('gemini-fixture')], 'gemini-fixture', source='magpie')
+        self.app._import_content(json.dumps(payload))
+        self.complete()
+        self.assertEqual(self.app.source.get(), 'Magpie')
+        self.assertEqual(self.app.selection.selected, {'gemini-fixture'})
+        self.assertEqual(self.app.model.get(), 'gemini-fixture')
+        self.assertEqual(self.app._payload(), payload)
+        self.assertEqual(self.app.proxy_login_button.cget('text'), '使用 Magpie')
+        self.error.assert_not_called()
+
     def test_default_window_fits_all_controls(self):
-        self.app.update_idletasks()
-        self.assertLessEqual(self.app.winfo_reqheight(), self.app.minsize()[1])
-        self.assertLessEqual(self.app.winfo_reqwidth(), self.app.minsize()[0])
+        self.app._api_client = SimpleNamespace(available=True, directory=self.root / 'api', client_id='fixture-layout')
+        for source in ('CLIProxyAPI', 'Magpie'):
+            for target in (AGENTS['codex'].label, API_TARGET_LABEL):
+                with self.subTest(source=source, target=target):
+                    self.app.source.set(source)
+                    self.app.agent.set(target)
+                    self.app._agent_changed()
+                    self.app.update_idletasks()
+                    self.assertLessEqual(self.app.winfo_reqheight(), self.app.minsize()[1])
+                    self.assertLessEqual(self.app.winfo_reqwidth(), self.app.minsize()[0])
+                    self.assertEqual(str(self.app.open_api_button.cget('state')),
+                                     'normal' if target == API_TARGET_LABEL else 'disabled')
+                    self.assertEqual(str(self.app.delete_api_button.cget('state')),
+                                     'normal' if target == API_TARGET_LABEL else 'disabled')
+                    self.assertEqual(str(self.app.api_client_combo.cget('state')), 'readonly')
+                    self.assertEqual(bool(self.app.login_controls.winfo_manager()), target != API_TARGET_LABEL)
+
+    def test_delete_api_client_in_hidden_window_clears_selection_without_selecting_another(self):
+        import json
+        clients = tuple(SimpleNamespace(client_id=f'fixture-{number}', name=f'Codex API{number}',
+            available=True, installed=True, managed=True, legacy=False, notes=(),
+            directory=self.root / f'api-{number}', launcher=self.root / f'Codex API{number}.app')
+            for number in (1, 2))
+        first, second = clients
+        self.app.directory.set(str(self.root / 'official'))
+        self.app._api_client_ready(first)
+        self.app._set_api_clients(clients)
+        self.assertEqual(str(self.app.delete_api_button.cget('state')), 'normal')
+        plan = SimpleNamespace(client=first, client_id=first.client_id, name=first.name,
+            needs_quit=False, running_pids=(), keep_history=False)
+        result = SimpleNamespace(client_id=first.client_id, name=first.name,
+            moved_count=3, retained_count=0, notes=('已移入受限撤销区。',), recoverable=True)
+        with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_delete', return_value=plan) as prepare, \
+             mock.patch('cliproxy_config.gui.api_client_facade.preview_api_delete', return_value='固定安全预览'), \
+             mock.patch('cliproxy_config.gui.api_client_facade.commit_api_delete', return_value=result) as commit, \
+             mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=(second,)), \
+             mock.patch('cliproxy_config.gui.messagebox.askyesno', return_value=True) as confirm:
+            self.app._delete_api_client()
+            self.complete()
+            self.app._discover_api_client()
+            self.complete()
+        prepare.assert_called_once_with(first, keep_history=False)
+        commit.assert_called_once_with(plan)
+        confirm.assert_called_once()
+        self.assertEqual(self.app.agent.get(), API_TARGET_LABEL)
+        self.assertIsNone(self.app._api_client)
+        self.assertEqual(self.app.directory.get(), '')
+        self.assertEqual(self.app.api_client_choice.get(), '')
+        self.assertEqual(str(self.app.delete_api_button.cget('state')), 'disabled')
+        self.assertEqual(str(self.app.directory_entry.cget('state')), 'readonly')
+        self.assertEqual(tuple(self.app.api_client_combo.cget('values')), (second.name,))
+        self.assertNotIn(first.name, self.app.agent_combo.cget('values'))
+        self.assertIn(second.name, self.app.agent_combo.cget('values'))
+        self.assertEqual(self.app.agent_combo.get(), API_TARGET_LABEL)
+        saved = json.loads(self.app.preferences_path.read_text())
+        self.assertNotIn('api_client_id', saved)
+        self.assertTrue(saved['api_client_selection_required'])
+        self.assertFalse(first.directory.exists())
+        self.assertFalse(first.launcher.exists())
+        self.error.assert_not_called()
+
+    def test_discovery_selects_explicit_api_target_and_keeps_official_files(self):
+        from cliproxy_config.agents import prepare_import
+        self.fetch()
+        self.app._select_all(True)
+        official, api = self.root / 'official', self.root / 'api'
+        official.mkdir()
+        original = b'model = "keep-original"\n'
+        (official / 'config.toml').write_bytes(original)
+        self.app.directory.set(str(official))
+        client = SimpleNamespace(available=True, directory=api, notes=(), launcher=self.root / 'Codex API.app', legacy=True)
+        with mock.patch('cliproxy_config.gui.api_client_facade.list_codex_api_clients', return_value=(client,)):
+            self.app._discover_api_client()
+            self.complete()
+        self.assertIn(API_TARGET_LABEL, self.app.agent_combo.cget('values'))
+        self.assertEqual(self.app.agent.get(), API_TARGET_LABEL)
+        self.assertEqual(str(self.app.directory_entry.cget('state')), 'readonly')
+        self.assertEqual(str(self.app.directory_button.cget('state')), 'disabled')
+        self.assertIn('Codex API', self.app.api_client_name.get())
+        self.app.agent.set(AGENTS['codex'].label)
+        self.app.agent_combo.event_generate('<<ComboboxSelected>>')
+        self.assertEqual(self.app.directory.get(), str(official))
+        self.assertEqual(str(self.app.directory_entry.cget('state')), 'normal')
+        self.app.agent.set(API_TARGET_LABEL)
+        self.app.agent_combo.event_generate('<<ComboboxSelected>>')
+        self.assertEqual(self.app.directory.get(), str(api))
+        self.assertEqual(str(self.app.directory_entry.cget('state')), 'readonly')
+        with mock.patch('cliproxy_config.gui.api_client_facade.preview_api_client', return_value='fixture masked preview') as preview:
+            self.app._preview()
+            self.complete()
+        preview.assert_called_once_with(client, self.app._payload())
+        self.assertIn(API_TARGET_LABEL, self.app.preview_window.title())
+        self.assertIn('Codex API（原有入口）', self.app.preview_window.title())
+        self.assertIn(f'配置目录：{api}', self.app.preview.get('1.0', 'end'))
+        self.assertNotIn('fixture-key', self.app.preview.get('1.0', 'end'))
+        self.app.backup_enabled.set(False)
+        prepared = SimpleNamespace(client=client, plan=prepare_import('codex', self.app._payload()),
+                                   directory=api, recovered=False)
+        with mock.patch('cliproxy_config.gui.api_client_facade.prepare_api_import', return_value=prepared), \
+             mock.patch('cliproxy_config.gui.api_client_facade.commit_api_import', return_value=None) as commit:
+            self.app._apply()
+            self.complete()
+        commit.assert_called_once_with(prepared, None, backup=False, backup_path=None)
+        # Switching the current target must not relabel the completed import.
+        self.app.agent.set(AGENTS['codex'].label)
+        self.app.agent_combo.event_generate('<<ComboboxSelected>>')
+        self.assertEqual(self.app.directory.get(), str(official))
+        self.assertEqual(str(self.app.directory_entry.cget('state')), 'normal')
+        self.assertFalse(api.exists())
+        self.assertEqual(list(official.iterdir()), [official / 'config.toml'])
+        self.assertEqual((official / 'config.toml').read_bytes(), original)
+        self.assertIn(API_TARGET_LABEL, self.app.result_window.title())
+        self.assertIn(f'目标软件：{API_TARGET_LABEL}', self.app.result_summary.get())
+        self.assertIn(f'配置目录：{api}', self.app.result_summary.get())
+        self.assertIn('当前客户端：Codex API（原有入口）', self.app.result_summary.get())
+        self.error.assert_not_called()
+
+    def test_api_failure_and_empty_results_keep_the_explicit_target(self):
+        from cliproxy_config.agents import prepare_import
+        self.fetch()
+        self.app._select_all(True)
+        plan = prepare_import('codex', self.app._payload())
+        for result, error in ((plan, 'fixture failure'), (SimpleNamespace(accepted=(), skipped=()), None)):
+            with self.subTest(error=error):
+                self.app._show_import_result('codex', result, error=error,
+                    target_label=API_TARGET_LABEL, directory=self.root / 'api', client_name='Codex API（原有入口）')
+                self.assertIn(API_TARGET_LABEL, self.app.result_window.title())
+                self.assertIn('Codex API（原有入口）', self.app.result_window.title())
+                self.assertIn(f'配置目录：{self.root / "api"}', self.app.result_summary.get())
+                self.assertNotIn('已导入', self.app.result_summary.get())
 
     def test_default_combo_values_and_keyboard_indices_are_current_for_special_names(self):
         names = ('model with spaces', 'model{braces}', r'model\backslash', '模型中文', 'model"quote')
@@ -426,10 +2239,12 @@ class CodexLoginFlowTests(unittest.TestCase):
         with mock.patch.object(self.app, '_password', return_value=None), \
              mock.patch.object(self.app, '_backup_location', side_effect=AssertionError('password cancelled')):
             self.app._switch_login('oauth')
+            self.complete()
         self.assertEqual(_snapshot(directory), before)
         self.app.backup_encrypted.set(False)
         with mock.patch.object(self.app, '_backup_location', return_value=None):
             self.app._switch_login('oauth')
+            self.complete()
         self.assertEqual(_snapshot(directory), before)
         self.assertFalse(self.app.busy)
 
@@ -454,6 +2269,7 @@ class CodexLoginFlowTests(unittest.TestCase):
         with mock.patch.object(self.app, '_password', side_effect=AssertionError('validate first')), \
              mock.patch.object(self.app, '_backup_location', side_effect=AssertionError('validate first')):
             self.app._switch_login('cliproxyapi')
+            self.complete()
         self.assertIn('先一键导入', self.app.status.get())
         self.assertFalse(self.app.busy)
         self.assertFalse((self.root / 'not-imported').exists())
@@ -467,7 +2283,9 @@ class CodexLoginFlowTests(unittest.TestCase):
             self.app.agent.set(AGENTS[agent].label)
             self.app.update_idletasks()
             self.assertEqual(self.app.login_controls.winfo_manager(), 'pack' if agent == 'codex' else '')
+            self.assertEqual(str(self.app.open_api_button.cget('state')), 'disabled')
         self.app._switch_login('oauth')
+        self.complete()
         self.assertIn('仅支持 GPT / Codex', self.app.status.get())
 
 
@@ -576,6 +2394,7 @@ class UnifiedDesktopFlowTests(unittest.TestCase):
         target=self.root/'cancelled-client';self.app.directory.set(str(target))
         with mock.patch('cliproxy_config.gui.filedialog.asksaveasfilename',return_value=''):
             self.app._apply()
+            self.complete()
         self.assertFalse(target.exists())
         self.assertFalse(self.app.busy)
         self.error.assert_not_called()
@@ -591,6 +2410,7 @@ class UnifiedDesktopFlowTests(unittest.TestCase):
         with mock.patch('cliproxy_config.gui.filedialog.askopenfilename',return_value=str(source)), \
              mock.patch('cliproxy_config.gui.filedialog.asksaveasfilename',side_effect=AssertionError('must not save')):
             self.app._restore()
+            self.complete()
         self.assertFalse(target.exists())
         self.error.assert_called_once()
 
@@ -615,6 +2435,7 @@ class CompatibleImportFlowTests(unittest.TestCase):
         self.app.directory.set(str(target))
         self.app.backup_enabled.set(False)
         self.app._preview()
+        self.complete()
         preview = self.app.preview.get('1.0', 'end')
         self.assertIn(native, preview)
         self.assertNotIn('fixture-key', preview)
@@ -646,6 +2467,7 @@ class CompatibleImportFlowTests(unittest.TestCase):
         with mock.patch.object(self.app, '_password', side_effect=AssertionError('validate first')), \
              mock.patch.object(self.app, '_backup_location', side_effect=AssertionError('validate first')):
             self.app._apply()
+            self.complete()
         self.assertFalse(self.app.busy)
         self.assertEqual((target / 'settings.json').read_bytes(), original)
         self.error.assert_called_once()
@@ -666,6 +2488,7 @@ class CompatibleImportFlowTests(unittest.TestCase):
         self.mixed_selection()
         selected = set(self.app.selection.selected)
         self.app._preview()
+        self.complete()
         preview = self.app.preview.get('1.0', 'end')
         self.assertIn('可导入 1 个，跳过 3 个', preview)
         self.assertIn('Images API', preview)
@@ -712,6 +2535,7 @@ class CompatibleImportFlowTests(unittest.TestCase):
              mock.patch('cliproxy_config.gui.commit_agent_import', side_effect=AssertionError('no writes')), \
              mock.patch('cliproxy_config.gui.test_model', side_effect=AssertionError('no paid request')):
             self.app._apply()
+            self.complete()
             self.app._test()
         self.assertEqual(self.app.last_import_outcome, 'empty')
         self.assertIn('未修改任何配置', self.app.result_summary.get())
@@ -734,6 +2558,7 @@ class CompatibleImportFlowTests(unittest.TestCase):
         target = self.root / 'codex'
         self.app.directory.set(str(target))
         self.app._apply()
+        self.complete()
         self.assertEqual(self.app.last_import_outcome, 'empty')
         self.assertIn('原生上下文', self.app.last_import_plan.skipped[0].reason)
         self.assertFalse(target.exists())
@@ -809,10 +2634,12 @@ class WorkflowStabilityTests(unittest.TestCase):
     def test_worker_failure_stops_progress_and_restores_the_controls(self):
         def fail():
             raise ConfigError('模拟失败')
+        states = [(widget, str(widget.cget('state'))) for widget in self.app.widgets]
         self.app._run(fail, lambda _: self.fail('must not succeed'), '处理中')
         self.complete()
         self.assertEqual(self.app.progress.winfo_manager(), '')
-        self.assertTrue(all(str(widget.cget('state')) != 'disabled' for widget in self.app.widgets))
+        for widget, state in states:
+            self.assertEqual(str(widget.cget('state')), state)
         self.error.assert_called_once()
 
     def test_export_does_not_overwrite_codex_account_credentials(self):

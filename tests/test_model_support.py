@@ -14,6 +14,42 @@ def connection(rows, default=None):
 
 
 class ModelSupportTests(unittest.TestCase):
+    def test_codex_auto_review_is_explained_and_not_exposed_as_a_chat_model(self):
+        for source in ('cliproxyapi', 'magpie'):
+            with self.subTest(source=source):
+                rows = [model_row('codex-auto-review', visibility='hide'), model_row('gpt-fixture'),
+                        model_row('proxy-auto-review'), model_row('codex-auto-review-v2')]
+                payload = make_connection('https://fixture.invalid/v1', 'fixture-secret', rows,
+                                          'codex-auto-review', source=source, require_capabilities=False)
+                original = deepcopy(payload)
+                plan = prepare_import('codex', payload)
+                self.assertEqual(plan.accepted, ('gpt-fixture', 'proxy-auto-review', 'codex-auto-review-v2'))
+                self.assertEqual(plan.skipped[0].name, 'codex-auto-review')
+                self.assertIn('自动审查', plan.skipped[0].reason)
+                self.assertTrue(plan.default_changed)
+                self.assertEqual(plan.default_model, 'gpt-fixture')
+                self.assertEqual(payload, original)
+                self.assertEqual(prepare_import('pi', payload).accepted,
+                                 ('codex-auto-review', 'gpt-fixture', 'proxy-auto-review', 'codex-auto-review-v2'))
+
+    def test_explicit_codex_import_lists_hidden_models_without_enabling_disabled_api(self):
+        for source in ('cliproxyapi', 'magpie'):
+            with self.subTest(source=source):
+                rows = [model_row('hidden', visibility='hide'), model_row('unlisted', visibility='none'),
+                        model_row('disabled', supported_in_api=False)]
+                payload = make_connection('https://fixture.invalid/v1', 'fixture-secret', rows,
+                                          'hidden', source=source, require_capabilities=False)
+                original = deepcopy(payload)
+                plan = prepare_import('codex', payload)
+                self.assertEqual(plan.accepted, ('hidden', 'unlisted'))
+                self.assertEqual([row['visibility'] for row in plan.payload['catalog']['models']], ['list', 'list'])
+                self.assertEqual(plan.skipped[0].name, 'disabled')
+                self.assertEqual(plan.payload['catalog']['models'][0], dict(rows[0]['codex'], visibility='list'))
+                self.assertEqual(payload, original)
+                portable = decode_document(encode_document(payload).encode())
+                self.assertEqual(portable, original)
+                self.assertEqual(prepare_import('pi', payload).payload['catalog']['models'][0]['visibility'], 'hide')
+
     def test_cross_vendor_desktop_routes_preserve_real_models_and_default(self):
         rows = [model_row('gpt-fixture'), model_row('gemini-fixture')]
         for row in rows:

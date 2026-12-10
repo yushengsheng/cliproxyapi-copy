@@ -16,6 +16,7 @@ from ruamel.yaml.error import YAMLError
 
 from .client import configuration_directory
 from .config import (CODEX_FILES, MAX_LOCAL_BYTES, _backup_states, _commit, _snapshot,
+                     MAGPIE_CODEX_FILES, codex_files, connection_source,
                      needs_codex_recovery, read_bytes, render_codex_import, validate_connection)
 from .crypto import ConfigError, decode_document
 from .model_support import ImportPlan, plan_import, plan_summary
@@ -23,6 +24,7 @@ from .claude_models import model_entry
 
 CLAUDE_PROFILE_ID = "f1250c21-45c7-4b32-90fb-131f25cab970"
 CLAUDE_PROFILE = "configLibrary/" + CLAUDE_PROFILE_ID + ".json"
+MAGPIE_CLAUDE_PROFILE_ID = "4b0f4970-f87b-4d62-9c4e-56defdf860bb"
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,7 @@ class PreparedImport:
     before: dict = field(repr=False)
     desired: dict = field(repr=False)
     recovered: bool = False
+    files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,8 @@ class PreparedRestore:
     directory: Path
     before: dict = field(repr=False)
     desired: dict = field(repr=False)
+    files: tuple[str, ...] = ()
+    source: str = "cliproxyapi"
 
 
 AGENTS = {
@@ -66,6 +71,18 @@ PROVIDER = "cliproxyapi"
 # The CLIProxyAPI extension replaces its own provider at startup. Keep static
 # imports separate so installing that extension cannot hide the selected models.
 PI_PROVIDER = "cliproxyapi-config"
+
+
+def agent_files(agent: str, source="cliproxyapi") -> tuple[str, ...]:
+    if agent == "codex":
+        return codex_files(source)
+    if agent == "claude" and source == "magpie":
+        return ("configLibrary/" + MAGPIE_CLAUDE_PROFILE_ID + ".json", *AGENTS[agent].files[1:])
+    return AGENTS[agent].files
+
+
+def protected_agent_files(agent: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*agent_files(agent), *agent_files(agent, "magpie"), "auth.json")))
 
 
 def default_directory(agent: str, home: Path | None = None, environment=None) -> Path:
@@ -180,6 +197,12 @@ def _render_agent(agent: str, before: dict, plan: ImportPlan, directory: Path) -
     if plan.payload is None:
         raise ConfigError("没有可导入的模型，未修改任何配置。\n" + plan_summary(plan))
     payload = plan.payload
+    source = connection_source(payload)
+    provider_id = "magpie-config" if source == "magpie" else PROVIDER
+    provider_label = "Magpie" if source == "magpie" else "CLIProxyAPI"
+    pi_provider = "magpie-config" if source == "magpie" else PI_PROVIDER
+    claude_id = MAGPIE_CLAUDE_PROFILE_ID if source == "magpie" else CLAUDE_PROFILE_ID
+    claude_profile = "configLibrary/" + claude_id + ".json"
     rows = payload["catalog"]["models"]
     names = [row["slug"] for row in rows]
     key, base, model = payload["api_key"], payload["base_url"], payload["model"]
@@ -193,7 +216,7 @@ def _render_agent(agent: str, before: dict, plan: ImportPlan, directory: Path) -
             providers = ai.setdefault("providers", [])
             if not isinstance(providers, list) or any(not isinstance(item, dict) for item in providers):
                 raise ValueError()
-            provider_id = _siyuan_id("provider:" + PROVIDER)
+            provider_id = _siyuan_id("provider:" + provider_id)
             models = _siyuan_models(rows, provider_id)
             model_ids = {model["name"]: model["id"] for model in models}
             secret = _siyuan_secret(key)
@@ -201,7 +224,7 @@ def _render_agent(agent: str, before: dict, plan: ImportPlan, directory: Path) -
             # SiYuan providers and their credentials remain available for
             # manual switching, even if a user gave one the same display name.
             providers = [item for item in providers if item.get("id") != provider_id]
-            providers.append({"id": provider_id, "displayName": "CLIProxyAPI", "enabled": True,
+            providers.append({"id": provider_id, "displayName": provider_label, "enabled": True,
                               "apiKey": secret, "baseURL": base, "protocol": "openai",
                               "requestTimeout": 120, "models": models})
             ai["providers"] = providers
@@ -218,16 +241,16 @@ def _render_agent(agent: str, before: dict, plan: ImportPlan, directory: Path) -
                 legacy.update({"APIKey": secret, "APIModel": model, "APIBaseURL": base})
             return {"conf/conf.json": _encode(document)}
         if agent == "claude":
-            document = _json(original(CLAUDE_PROFILE))
+            document = _json(original(claude_profile))
             meta = _json(original("configLibrary/_meta.json"))
             if meta.get("hybridPointer"):
                 raise ConfigError("Claude 桌面版正在使用远程托管配置，请先在 Claude 中切换为本地配置后导入。")
             entries = meta.setdefault("entries", [])
             if not isinstance(entries, list) or any(not isinstance(row, dict) for row in entries):
                 raise ValueError()
-            entries[:] = [row for row in entries if row.get("id") != CLAUDE_PROFILE_ID]
-            entries.append({"id": CLAUDE_PROFILE_ID, "name": "CLIProxyAPI", "provider": "gateway"})
-            meta["appliedId"] = CLAUDE_PROFILE_ID
+            entries[:] = [row for row in entries if row.get("id") != claude_id]
+            entries.append({"id": claude_id, "name": provider_label, "provider": "gateway"})
+            meta["appliedId"] = claude_id
             ordered = sorted(rows, key=lambda row: row["slug"] != model)
             document.update({"inferenceProvider": "gateway", "inferenceCredentialKind": "static",
                 "inferenceGatewayBaseUrl": base.rstrip("/")[:-len("/v1")], "inferenceGatewayApiKey": key,
@@ -237,7 +260,7 @@ def _render_agent(agent: str, before: dict, plan: ImportPlan, directory: Path) -
                 "isClaudeCodeForDesktopEnabled": True})
             root = _json(original("claude_desktop_config.json"))
             root["deploymentMode"] = "3p"
-            return {CLAUDE_PROFILE: _encode(document), "configLibrary/_meta.json": _encode(meta),
+            return {claude_profile: _encode(document), "configLibrary/_meta.json": _encode(meta),
                     "claude_desktop_config.json": _encode(root)}
         if agent == "claude-code":
             document = _json(original("settings.json"))
@@ -265,29 +288,29 @@ def _render_agent(agent: str, before: dict, plan: ImportPlan, directory: Path) -
             document = _json(original("models.json"))
             # Pi interpolates $ and treats ! as a command in apiKey. Use auth.json's
             # literal credential format so arbitrary server keys cannot become commands.
-            _section(document, "providers")[PI_PROVIDER] = {"baseUrl": base, "api": "openai-responses",
+            _section(document, "providers")[pi_provider] = {"baseUrl": base, "api": "openai-responses",
                 "models": [{"id": row["slug"], "name": row["slug"],
                             "reasoning": any(level.get("effort") not in (None, "none") for level in row.get("supported_reasoning_levels", [])),
                             "input": _pi_input(row),
                             "contextWindow": row.get("context_window", 32768), "maxTokens": 4096} for row in rows]}
             auth = _json(original("auth.json"))
-            if PI_PROVIDER in auth and (not isinstance(auth[PI_PROVIDER], dict)
-                                       or auth[PI_PROVIDER].get("type") != "api_key"):
+            if pi_provider in auth and (not isinstance(auth[pi_provider], dict)
+                                       or auth[pi_provider].get("type") != "api_key"):
                 raise ConfigError("pi 的导入来源已被其他登录方式占用，未覆盖原凭据。")
-            auth[PI_PROVIDER] = {"type": "api_key", "key": key}
+            auth[pi_provider] = {"type": "api_key", "key": key}
             settings = _json(original("settings.json"))
             # Imports add a source; they must not replace an existing account's
             # startup choice, thinking preference, or unrestricted model scope.
-            if settings.get("defaultProvider") == PI_PROVIDER or not (settings.get("defaultProvider") or settings.get("defaultModel")):
-                settings.update({"defaultProvider": PI_PROVIDER, "defaultModel": model})
+            if settings.get("defaultProvider") == pi_provider or not (settings.get("defaultProvider") or settings.get("defaultModel")):
+                settings.update({"defaultProvider": pi_provider, "defaultModel": model})
             scope = settings.get("enabledModels")
             if scope is not None:
                 if not isinstance(scope, list) or any(not isinstance(name, str) for name in scope):
                     raise ValueError()
                 if scope:
                     settings["enabledModels"] = list(dict.fromkeys(
-                        [name for name in scope if not name.startswith(PI_PROVIDER + "/")]
-                        + [PI_PROVIDER + "/" + name for name in names]))
+                        [name for name in scope if not name.startswith(pi_provider + "/")]
+                        + [pi_provider + "/" + name for name in names]))
             return {name: original(name) if original(name) is not None and _json(original(name)) == value
                     else _encode(value) for name, value in
                     (("models.json", document), ("settings.json", settings), ("auth.json", auth))}
@@ -301,7 +324,7 @@ def _render_agent(agent: str, before: dict, plan: ImportPlan, directory: Path) -
             if not isinstance(document, dict):
                 raise ValueError()
             # Replacing only our own provider also removes stale auth helpers/headers.
-            _section(document, "providers")[PROVIDER] = {"api": base, "api_key": key,
+            _section(document, "providers")[provider_id] = {"api": base, "api_key": key,
                 "transport": "chat_completions", "default_model": model,
                 "discover_models": False, "models": {name: {} for name in names}}
             if isinstance(document.get("model"), str):
@@ -309,7 +332,7 @@ def _render_agent(agent: str, before: dict, plan: ImportPlan, directory: Path) -
             current = _section(document, "model")
             for field in ("base_url", "api_key", "key_env", "model", "context_length", "api_mode", "transport"):
                 current.pop(field, None)
-            current.update({"provider": "custom:" + PROVIDER, "default": model})
+            current.update({"provider": "custom:" + provider_id, "default": model})
             output = StringIO()
             yaml.dump(document, output)
             return {"config.yaml": output.getvalue().encode("utf-8")}
@@ -335,7 +358,8 @@ def prepare_agent_import(agent: str, directory: Path, payload: dict) -> Prepared
     if plan.payload is None:
         return PreparedImport(agent, directory, plan, _frozen_states({}), _frozen_states({}))
     _check_import_policy(agent, directory)
-    before = _snapshot(directory, AGENTS[agent].files)
+    files = agent_files(agent, connection_source(plan.payload))
+    before = _snapshot(directory, files)
     rendered = _render_agent(agent, before, plan, directory)
     if any(len(value) > MAX_LOCAL_BYTES for value in rendered.values()):
         raise ConfigError("生成的配置文件过大。")
@@ -343,7 +367,7 @@ def prepare_agent_import(agent: str, directory: Path, payload: dict) -> Prepared
                else {"data": value, "mode": 0o600} for name, value in rendered.items()}
     original = before.get(AGENTS["codex"].files[0]) if agent == "codex" else None
     recovered = agent == "codex" and needs_codex_recovery(original["data"] if original else None)
-    return PreparedImport(agent, directory, plan, _frozen_states(before), _frozen_states(desired), recovered)
+    return PreparedImport(agent, directory, plan, _frozen_states(before), _frozen_states(desired), recovered, files)
 
 
 def commit_agent_import(prepared: PreparedImport, password: str | None = None,
@@ -352,7 +376,8 @@ def commit_agent_import(prepared: PreparedImport, password: str | None = None,
         raise ConfigError("没有可导入的模型，未修改任何配置。\n" + plan_summary(prepared.plan))
     _check_import_policy(prepared.agent, prepared.directory)
     return _commit(prepared.directory, prepared.before, prepared.desired, password,
-                   AGENTS[prepared.agent].files, prepared.agent, backup=backup, backup_path=backup_path)
+                   prepared.files or AGENTS[prepared.agent].files, prepared.agent, backup=backup, backup_path=backup_path,
+                   source=connection_source(prepared.plan.payload), protected_files=protected_agent_files(prepared.agent))
 
 
 def apply_agent(agent: str, directory: Path, payload: dict, password: str | None = None,
@@ -374,11 +399,17 @@ def prepare_agent_restore(agent: str, directory: Path, content: bytes,
         payload["agent"] = "claude-code"
     expected_agent = payload.pop("agent", "codex")
     original_directory = payload.pop("directory", None)
+    source = payload.pop("source", "cliproxyapi")
+    if source not in ("cliproxyapi", "magpie"):
+        raise ConfigError("备份的模型来源不受支持。")
     if agent == "codex" and original_directory != str(directory):
         raise ConfigError("恢复备份只能应用于生成它的原配置目录。跨电脑请使用导出的线路配置。")
     if expected_agent != agent or original_directory != str(directory):
         raise ConfigError("该备份不属于当前软件或配置目录。")
-    files = AGENTS[agent].files
+    files = agent_files(agent, source)
+    if agent == "codex" and set(payload.get("files", {})) == set(MAGPIE_CODEX_FILES):
+        files = MAGPIE_CODEX_FILES
+        source = "magpie"
     desired = _backup_states(payload, files)
     try:
         for name, row in desired.items():
@@ -394,14 +425,15 @@ def prepare_agent_restore(agent: str, directory: Path, content: bytes,
         raise ConfigError("备份中的目标软件配置格式错误，未覆盖任何文件。") from None
     before = _snapshot(directory, files)
     if agent == "pi":
-        desired = _restore_pi(before, desired)
-    return PreparedRestore(agent, directory, _frozen_states(before), _frozen_states(desired))
+        desired = _restore_pi(before, desired, provider="magpie-config" if source == "magpie" else PI_PROVIDER)
+    return PreparedRestore(agent, directory, _frozen_states(before), _frozen_states(desired), files, source)
 
 
 def commit_agent_restore(prepared: PreparedRestore, password: str | None = None,
                          *, backup_path: Path | None = None) -> Path:
     return _commit(prepared.directory, prepared.before, prepared.desired, password,
-                   AGENTS[prepared.agent].files, prepared.agent, backup_path=backup_path)
+                   prepared.files or AGENTS[prepared.agent].files, prepared.agent, backup_path=backup_path,
+                   source=prepared.source, protected_files=protected_agent_files(prepared.agent))
 
 
 def restore_agent(agent: str, directory: Path, content: bytes, password: str | None = None,
@@ -410,7 +442,7 @@ def restore_agent(agent: str, directory: Path, content: bytes, password: str | N
                                 backup_path=backup_path)
 
 
-def _restore_pi(before: dict, backup: dict) -> dict:
+def _restore_pi(before: dict, backup: dict, *, provider=PI_PROVIDER) -> dict:
     """Undo our source only: OAuth tokens may have rotated since the backup."""
     result = {}
     try:
@@ -420,24 +452,24 @@ def _restore_pi(before: dict, backup: dict) -> dict:
             if name == "models.json":
                 providers = _section(current, "providers")
                 saved_providers = _section(saved, "providers")
-                if PI_PROVIDER in saved_providers:
-                    providers[PI_PROVIDER] = saved_providers[PI_PROVIDER]
+                if provider in saved_providers:
+                    providers[provider] = saved_providers[provider]
                 else:
-                    providers.pop(PI_PROVIDER, None)
+                    providers.pop(provider, None)
                 if not providers and not (backup[name] and "providers" in _json(backup[name]["data"])):
                     current.pop("providers", None)
             elif name == "auth.json":
-                if PI_PROVIDER in current and (not isinstance(current[PI_PROVIDER], dict)
-                                              or current[PI_PROVIDER].get("type") != "api_key"):
+                if provider in current and (not isinstance(current[provider], dict)
+                                              or current[provider].get("type") != "api_key"):
                     raise ConfigError("pi 的导入来源已被其他登录方式占用，未覆盖原凭据。")
-                if PI_PROVIDER in saved:
-                    if not isinstance(saved[PI_PROVIDER], dict) or saved[PI_PROVIDER].get("type") != "api_key":
+                if provider in saved:
+                    if not isinstance(saved[provider], dict) or saved[provider].get("type") != "api_key":
                         raise ConfigError("备份中的 pi 导入凭据不是 API 密钥，未覆盖现有登录。")
-                    current[PI_PROVIDER] = saved[PI_PROVIDER]
+                    current[provider] = saved[provider]
                 else:
-                    current.pop(PI_PROVIDER, None)
+                    current.pop(provider, None)
             else:
-                if current.get("defaultProvider") in (None, PI_PROVIDER):
+                if current.get("defaultProvider") in (None, provider):
                     for key in ("defaultProvider", "defaultModel"):
                         if key in saved:
                             current[key] = saved[key]
@@ -449,8 +481,8 @@ def _restore_pi(before: dict, backup: dict) -> dict:
                                               or any(not isinstance(value, str) for value in values)):
                         raise ValueError()
                 if scope:
-                    remaining = [value for value in scope if not value.startswith(PI_PROVIDER + "/")]
-                    restored = [value for value in old_scope or [] if value.startswith(PI_PROVIDER + "/")]
+                    remaining = [value for value in scope if not value.startswith(provider + "/")]
+                    restored = [value for value in old_scope or [] if value.startswith(provider + "/")]
                     if remaining or restored:
                         current["enabledModels"] = list(dict.fromkeys(remaining + restored))
                     elif old_scope == []:

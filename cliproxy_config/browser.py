@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,10 +26,14 @@ _CAPTURE_HINTS = {
     "service_unavailable": "后台暂时不可用，请稍后重试，无需反复重新登录。",
     "unsupported_api": "后台未提供兼容的配置接口，请检查管理地址或服务版本。",
     "invalid_config": "后台配置响应格式不兼容，请检查服务版本及客户端 API 密钥。",
+    "magpie_api_required": "请在主窗口补充 Magpie 的实际 API 基础地址；远程管理页的内部回环地址不能作为本机网关。",
+    "magpie_key_required": "请在 Gateway 页面复制已启用的普通客户端 Key，或在主窗口填写；管理 Key 和掩码不适用。",
+    "magpie_connection_failed": "本地后台未运行或地址已过期，请从原管理器重新打开后台并更新地址。",
+    "page_load_failed": "后台页面未能加载，请确认后台已运行；关闭此窗口后，在主程序重新打开即可重试。",
 }
 
 
-def _capture_state(result: dict) -> dict:
+def _capture_state(result: dict, *, source="cliproxyapi") -> dict:
     if not isinstance(result, dict):
         raise ConfigError("登录窗口返回了无效数据，请重新获取。")
     if result.get("status") == "ok":
@@ -36,8 +42,19 @@ def _capture_state(result: dict) -> dict:
                 not isinstance(key, str) or not 1 <= len(key) <= 8192
                 or any(ord(c) < 33 or ord(c) == 127 for c in key) for key in keys)):
             keys = []
-        return {"status": "ok", "keys": keys}
+        state = {"status": "ok", "keys": keys}
+        if source == "magpie" and result.get("base_url"):
+            from .magpie import api_address
+            try:
+                state["base_url"] = api_address(result["base_url"])
+            except ConfigError:
+                pass
+        return state
     status = result.get("status")
+    if source == "magpie" and status == "failed":
+        reason = result.get("reason")
+        return {"status": "failed", "reason": reason if isinstance(reason, str) and reason in _CAPTURE_HINTS
+                else "invalid_config"}
     state = {"status": status if isinstance(status, str) and status in
              ("waiting", "wrong_origin", "closed", "cancelled", "loading") else "waiting"}
     reason = result.get("reason")
@@ -48,6 +65,82 @@ def _capture_state(result: dict) -> dict:
 
 class BrowserUnavailable(ConfigError):
     """An external browser cannot be read; the built-in window can be used."""
+
+
+def _local_magpie_available(page: str) -> bool:
+    """Probe only the exact HTTP loopback endpoint; send no request or secret."""
+    parsed = urllib.parse.urlsplit(page)
+    host = parsed.hostname or ""
+    try:
+        local = host.lower() == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        local = False
+    if parsed.scheme != "http" or not local:
+        return True
+    try:
+        with socket.create_connection((host, parsed.port or 80), timeout=3):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+class _InitialPageLoad:
+    """Use public WebView events without depending on a native error delegate."""
+
+    def __init__(self, window, page, finished, on_failure, *, timeout=15):
+        self.window, self.finished, self.on_failure = window, finished, on_failure
+        self.timeout = timeout
+        self.loaded = self.failed = self.cancelled = False
+        self._lock = threading.Lock()
+        self._page = self._page_key(page)
+
+    @staticmethod
+    def _page_key(url):
+        parsed = urllib.parse.urlsplit(url)
+        return (parsed.scheme.lower(), (parsed.hostname or "").lower(),
+                parsed.port or (443 if parsed.scheme == "https" else 80), parsed.path or "/", parsed.query)
+
+    def cancel(self):
+        with self._lock:
+            self.cancelled = True
+
+    def on_loaded(self):
+        with self._lock:
+            self.loaded = True
+
+    def _fail(self):
+        with self._lock:
+            if self.cancelled or self.failed:
+                return
+            self.failed = True
+        self.on_failure()
+
+    def on_response(self, response):
+        try:
+            main_page = self._page_key(response.url) == self._page
+            # A 401/403 page can be the backend's native login form. Leave that
+            # document intact so the user can complete its authentication.
+            failed = isinstance(response.status_code, int) and (response.status_code in (404, 410)
+                                                               or 500 <= response.status_code <= 599)
+        except (AttributeError, TypeError, ValueError):
+            return
+        if main_page and failed:
+            self._fail()
+
+    def on_shown(self):
+        # This event runs on pywebview's callback thread. Closing the window
+        # wakes the wait immediately; a normal login has no time limit.
+        deadline = time.monotonic() + self.timeout
+        while not self.finished.wait(.1):
+            with self._lock:
+                if self.cancelled or self.failed or self.loaded:
+                    return
+            if self.window.events.loaded.is_set():
+                self.on_loaded()
+                return
+            if time.monotonic() >= deadline:
+                self._fail()
+                return
 
 
 def capture_script(origin: str, prefix: str = "") -> str:
@@ -235,6 +328,14 @@ def capture_script(origin: str, prefix: str = "") -> str:
     })()'''.replace("ORIGIN", json.dumps(origin)).replace("PREFIX", json.dumps(prefix.rstrip("/")))
 
 
+def _reader_script(page, origin, source, need_base, need_key):
+    if source == "magpie":
+        from .magpie import capture_script as magpie_capture
+        return magpie_capture(origin, urllib.parse.urlsplit(page).path.rstrip("/"),
+                              need_base=need_base, need_key=need_key)
+    return capture_script(origin, urllib.parse.urlsplit(page).path.removesuffix("/management.html"))
+
+
 def _native_eval(page: str, browser: str, script: str, *, open_if_missing=False) -> dict:
     application = {"Brave": "Brave Browser", "Chrome": "Google Chrome"}[browser]
     source = '''on run argv
@@ -271,20 +372,23 @@ end run
         raise BrowserUnavailable("外部浏览器暂不可读取，将改用内置登录窗口。") from None
 
 
-def read_native(page: str, browser: str, origin: str) -> dict:
+def read_native(page: str, browser: str, origin: str, *, source="cliproxyapi", need_base=True, need_key=True) -> dict:
     if sys.platform != "darwin":
         raise BrowserUnavailable("此系统使用内置登录窗口获取网页数据。")
-    script = capture_script(origin, urllib.parse.urlsplit(page).path.removesuffix("/management.html"))
+    script = _reader_script(page, origin, source, need_base, need_key)
     deadline = time.monotonic() + 180
-    cleanup = "window.__cliproxyCapture?.cleanup?.(); JSON.stringify({status:'done'})"
+    slot = "__magpieImportCapture" if source == "magpie" else "__cliproxyCapture"
+    cleanup = "window." + slot + "?.cleanup?.(); JSON.stringify({status:'done'})"
     _native_eval(page, browser, cleanup, open_if_missing=True)
     reason = None
     try:
         while time.monotonic() < deadline:
-            result = _capture_state(_native_eval(page, browser, script))
+            result = _capture_state(_native_eval(page, browser, script), source=source)
             reason = result.get("reason", reason)
             if result["status"] == "ok":
                 return result
+            if source == "magpie" and result["status"] == "failed":
+                raise ConfigError(_CAPTURE_HINTS[result["reason"]])
             if result["status"] == "closed":
                 raise ConfigError("后台标签页已关闭，已取消网页获取。" + _CAPTURE_HINTS.get(reason, ""))
             time.sleep(.6)
@@ -298,7 +402,49 @@ def read_native(page: str, browser: str, origin: str) -> dict:
     raise BrowserUnavailable("外部浏览器读取超时，将改用内置登录窗口。")
 
 
-def read_builtin(page: str, origin: str) -> dict:
+def _stop_browser_child(process):
+    """Reap only the dedicated helper created by this read operation."""
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=5)
+
+
+def _wait_browser_result(process, destination, *, login_only):
+    deadline = None if login_only else time.monotonic() + 300
+    exited = False
+    while not destination.is_file():
+        interval = .2 if deadline is None else min(.2, max(0, deadline - time.monotonic()))
+        if interval <= 0:
+            if destination.is_file():
+                break
+            _stop_browser_child(process)
+            raise ConfigError("等待登录超时，请重新获取模型。")
+        try:
+            process.wait(timeout=interval)
+            exited = True
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    if destination.is_file() and not exited:
+        # An atomic result means our work is complete. pywebview can leave a
+        # non-daemon JS callback waiting after the last window has closed.
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            _stop_browser_child(process)
+
+
+def read_builtin(page: str, origin: str, *, source="cliproxyapi", need_base=True, need_key=True,
+                 login_only=False) -> dict:
     with tempfile.TemporaryDirectory(prefix="cliproxy-browser-") as folder:
         destination = Path(folder).resolve() / "result.json"
         if getattr(sys, "frozen", False):
@@ -307,23 +453,28 @@ def read_builtin(page: str, origin: str) -> dict:
             # -m resolves the package from the working directory, not from the caller's sys.path.
             command = [sys.executable, "-m", "cliproxy_config.browser", page, origin, str(destination)]
             cwd = Path(__file__).resolve().parents[1]
+        if source == "magpie":
+            command.extend(["--magpie", "need-api" if need_base else "known-api", "need-key" if need_key else "known-key"])
+            if login_only:
+                command.append("--login-only")
         try:
             process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                process.wait(timeout=300)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-                raise ConfigError("等待登录超时，请重新获取模型。") from None
+                _wait_browser_result(process, destination, login_only=login_only)
+            finally:
+                # The helper belongs to this operation even if waiting or
+                # reading its result fails. Never leave its window orphaned.
+                if process.poll() is None:
+                    _stop_browser_child(process)
             if not destination.is_file():
                 raise ConfigError("内置登录窗口无法启动。请检查 pywebview 及系统 WebView 组件，或选择 Brave / Chrome。")
-            result = _capture_state(json.loads(read_bytes(destination, 3 * 1024 * 1024)))
+            result = _capture_state(json.loads(read_bytes(destination, 3 * 1024 * 1024)), source=source)
+            if source == "magpie" and login_only and result["status"] == "closed":
+                return {"status": "closed"}
             if result["status"] != "ok":
                 hint = _CAPTURE_HINTS.get(result.get("reason"), "请在登录窗口完成后台登录后再试。")
+                if result["status"] == "failed" or result.get("reason") in ("page_load_failed", "magpie_connection_failed"):
+                    raise ConfigError(hint)
                 raise ConfigError("已取消网页获取；" + hint)
             return result
         except OSError:
@@ -334,38 +485,102 @@ def read_builtin(page: str, origin: str) -> dict:
 
 def browser_main(arguments: list[str]) -> None:
     page, origin, output = arguments[:3]
-    import webview
     destination = Path(output).resolve()
-    script = capture_script(origin, urllib.parse.urlsplit(page).path.removesuffix("/management.html"))
+    magpie = len(arguments) > 3 and arguments[3] == "--magpie"
+    login_only = magpie and "--login-only" in arguments[4:]
+    if magpie and not _local_magpie_available(page):
+        atomic_write(destination, json.dumps({"status": "waiting", "reason": "magpie_connection_failed"}).encode("utf-8"))
+        return
+    import webview
+    source = "magpie" if magpie else "cliproxyapi"
+    script = ("" if login_only else _reader_script(page, origin, source, not magpie or "known-api" not in arguments[4:],
+                                                  not magpie or "known-key" not in arguments[4:]))
     finished = threading.Event()
     latest = {"status": "waiting"}
-    window = webview.create_window("登录 CLIProxyAPI 后台 · 登录后自动获取模型", page, width=1080, height=760)
+    completed = False
+    state_lock = threading.Lock()
+    label = "Magpie" if magpie else "CLIProxyAPI"
+    title = "登录 " + label + " 后台" + ("" if login_only else " · 登录后自动获取模型")
+    window = webview.create_window(title, page, width=1080, height=760)
+
+    def page_failed():
+        nonlocal latest
+        with state_lock:
+            if completed:
+                return
+            latest = {"status": "cancelled", "reason": "page_load_failed"}
+        message = _CAPTURE_HINTS["page_load_failed"]
+        try:
+            window.set_title("登录 " + label + " 后台 · 页面加载失败")
+        except Exception:
+            pass
+        try:
+            # Fixed local content only: never display a backend response,
+            # exception description, address, cookie or authentication header.
+            window.load_html('<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<title>页面加载失败</title><body style="font:16px system-ui,sans-serif;line-height:1.7;'
+                'max-width:640px;margin:100px auto;padding:24px;color:#1f2937;background:#f3f5f8">'
+                '<h1 style="font-size:24px">后台页面未能加载</h1><p>' + message + '</p></body></html>')
+        except Exception:
+            pass
+
+    initial_load = _InitialPageLoad(window, page, finished, page_failed)
+    window.events.shown += initial_load.on_shown
+    window.events.loaded += initial_load.on_loaded
+    window.events.response_received += initial_load.on_response
 
     def capture():
-        nonlocal latest
+        nonlocal latest, completed
         while not finished.wait(.5):
+            if initial_load.failed:
+                return
             try:
                 value = window.evaluate_js(script)
-                result = _capture_state(json.loads(value) if isinstance(value, str) else value)
+                result = _capture_state(json.loads(value) if isinstance(value, str) else value, source=source)
             except Exception:
                 # Navigation invalidates the current JS context; reinstall on the next page.
                 continue
-            if result.get("reason") != latest.get("reason") and result.get("reason"):
+            with state_lock:
+                if completed or initial_load.failed:
+                    return
+                old_reason = latest.get("reason")
+                latest = result
+                if result["status"] in ("ok", "failed"):
+                    completed = True
+            if result.get("reason") != old_reason and result.get("reason"):
                 try:
-                    window.set_title("登录 CLIProxyAPI 后台 · " + _CAPTURE_HINTS[result["reason"]])
+                    window.set_title("登录 " + label + " 后台 · " + _CAPTURE_HINTS[result["reason"]])
                 except Exception:
                     pass
-            latest = result
-            if result["status"] == "ok":
+            if result["status"] in ("ok", "failed"):
                 try:
                     atomic_write(destination, json.dumps(result).encode("utf-8"))
                 finally:
+                    initial_load.cancel()
                     finished.set()
                     window.destroy()
-    window.events.closed += lambda: finished.set()
-    storage = Path(arguments[3]).resolve() if len(arguments) > 3 else Path.home() / ".config/cliproxyapi-config/browser-data"
+
+    def closed():
+        nonlocal completed
+        with state_lock:
+            completed = True
+        initial_load.cancel()
+        finished.set()
+    window.events.closed += closed
+    storage = (Path(arguments[3]).resolve() if len(arguments) > 3 and not magpie
+               else Path.home() / ".config/cliproxyapi-config" / ("magpie-browser-data" if magpie else "browser-data"))
     storage.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if login_only:
+        webview.start(private_mode=False, storage_path=str(storage))
+        initial_load.cancel()
+        finished.set()
+        result = latest if latest.get("reason") == "page_load_failed" else {"status": "closed"}
+        atomic_write(destination, json.dumps(result).encode("utf-8"))
+        return
     webview.start(capture, private_mode=False, storage_path=str(storage))
+    initial_load.cancel()
+    finished.set()
     if not destination.exists():
         result = {"status": "cancelled"}
         if latest.get("reason"):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+import ipaddress
 import json
 import ssl
 import urllib.error
@@ -22,6 +23,7 @@ class Gateway:
     base_url: str
     keys: tuple[str, ...] = field(repr=False)
     models: tuple[dict, ...] = ()
+    source: str = "cliproxyapi"
 
 
 def management_url(value: str) -> tuple[str, str]:
@@ -58,6 +60,21 @@ def read_browser(url: str, browser: str) -> Gateway:
         raise ConfigError("后台未配置有效的客户端 API 密钥。请在后台添加后再获取。")
     keys = tuple(dict.fromkeys(keys))
     return Gateway(base_url, keys, fetch_models(base_url, keys[0]))
+
+
+def magpie_url(value: str) -> str:
+    from .magpie import management_page
+    return management_page(value)
+
+
+def read_magpie(url: str, browser: str, *, base_url="", api_key="") -> Gateway:
+    from .magpie import read_gateway
+    return read_gateway(url, browser, base_url=base_url, api_key=api_key)
+
+
+def open_magpie_login(url: str) -> None:
+    from .magpie import open_login
+    open_login(url)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -99,12 +116,14 @@ def _http_error_hint(error: urllib.error.HTTPError) -> str:
 
 
 def _request(base_url: str, key: str, path: str, body: dict | None = None, *, allow_not_found=False,
-             anthropic=False) -> dict:
+             anthropic=False, allow_loopback=False) -> dict:
     # Validate origin and headers before constructing an authenticated request.
     base_url = base_url.rstrip("/")
     if not base_url.endswith("/v1"):
         raise ConfigError("接口地址必须以 /v1 结尾。")
-    management_url(base_url[:-len("/v1")] + "/management.html")
+    # Connection validation is shared by saved nodes and both live sources.
+    from .config import _url
+    _url(base_url, allow_loopback=allow_loopback)
     if not key or len(key) > 8192 or any(ord(c) < 33 for c in key):
         raise ConfigError("客户端 API 密钥无效。")
     headers = {"Authorization": "Bearer " + key, "Accept": "application/json"}
@@ -116,8 +135,15 @@ def _request(base_url: str, key: str, path: str, body: dict | None = None, *, al
         headers["anthropic-version"] = "2023-06-01"
     request = urllib.request.Request(base_url + path,
         data=None if body is None else json.dumps(body).encode("utf-8"), headers=headers)
-    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(
-        context=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)))
+    handlers = [_NoRedirect(), urllib.request.HTTPSHandler(context=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT))]
+    host = urllib.parse.urlsplit(base_url).hostname
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if loopback:
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(request, timeout=45) as response:
             content = response.read(MAX_LOCAL_BYTES + 1)
@@ -138,7 +164,12 @@ def _request(base_url: str, key: str, path: str, body: dict | None = None, *, al
         raise ConfigError("连接失败：请检查网络、系统信任的 HTTPS 证书及后台地址。") from None
 
 
-def fetch_models(base_url: str, key: str) -> tuple[dict, ...]:
+def fetch_models(base_url: str, key: str, *, source="cliproxyapi") -> tuple[dict, ...]:
+    if source == "magpie":
+        from .magpie import fetch_catalog
+        return fetch_catalog(base_url, key)
+    if source != "cliproxyapi":
+        raise ConfigError("不支持的模型来源。")
     rows = _request(base_url, key, "/models").get("data")
     if not isinstance(rows, list) or not 1 <= len(rows) <= 2048:
         raise ConfigError("服务器没有返回有效的模型列表。")
@@ -175,7 +206,10 @@ def fetch_models(base_url: str, key: str) -> tuple[dict, ...]:
     return tuple(models[key] for key in sorted(models))
 
 
-def make_connection(base_url: str, key: str, models: list[dict], default: str, *, require_capabilities=True) -> dict:
+def make_connection(base_url: str, key: str, models: list[dict], default: str, *, require_capabilities=True,
+                    source="cliproxyapi") -> dict:
+    if source not in {"cliproxyapi", "magpie"}:
+        raise ConfigError("不支持的模型来源。")
     catalog = []
     for row in models:
         native = row.get("codex")
@@ -187,9 +221,12 @@ def make_connection(base_url: str, key: str, models: list[dict], default: str, *
         native = deepcopy(native)
         native.update({field: deepcopy(row[field]) for field in DISCOVERY_FIELDS if field in row and field not in native})
         catalog.append(native)
-    payload = validate_connection({"kind": "connection", "version": 1, "base_url": base_url,
+    payload = {"kind": "connection", "version": 1, "base_url": base_url,
         "api_key": key, "model": default, "catalog": {"models": catalog}, "model_settings": {},
-        "provider_settings": {"supports_websockets": False}})
+        "provider_settings": {"supports_websockets": False}}
+    if source == "magpie":
+        payload["source"] = source
+    payload = validate_connection(payload)
     payload["model_settings"] = effective_model_settings(payload)
     return payload
 
@@ -216,7 +253,8 @@ def test_model(payload: dict, protocol: str, *, agent: str | None = None) -> str
             body["reasoning"] = {"effort": effort}
     else:
         raise ConfigError("不支持的接口协议。")
-    result = _request(payload["base_url"], payload["api_key"], path, body)
+    request_options = {"allow_loopback": True} if payload.get("source") == "magpie" else {}
+    result = _request(payload["base_url"], payload["api_key"], path, body, **request_options)
     if protocol == "responses":
         output = result.get("output")
         valid = result.get("status") == "completed" and isinstance(output, list) and any(

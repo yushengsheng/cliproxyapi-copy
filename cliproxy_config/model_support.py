@@ -55,6 +55,8 @@ def codex_capability_error(row: dict) -> str:
         return "旧版 32K 空思考目录不可靠，请从后台重新获取。"
     if row.get("supported_in_api") is False:
         return "后台能力目录声明此模型不支持 API 调用。"
+    if row.get("slug") == "codex-auto-review":
+        return "Codex 桌面普通模型菜单默认隐藏的自动审查保留项，请勾选具体模型。"
     return ""
 
 
@@ -152,6 +154,11 @@ def plan_import(agent: str, payload: dict, protocol: str) -> ImportPlan:
             desired = deepcopy(desired)
         except RecursionError:
             raise ConfigError("模型目录嵌套过深，无法导入。") from None
+        if agent == "codex":
+            # A user's explicit import must be selectable in the local picker.
+            # API eligibility and native capabilities were checked above.
+            for row in desired["catalog"]["models"]:
+                row["visibility"] = "list"
     return ImportPlan(desired, names, tuple(SkippedModel(row["slug"], skipped[row["slug"]])
         for row in rows if row["slug"] in skipped), payload["model"])
 

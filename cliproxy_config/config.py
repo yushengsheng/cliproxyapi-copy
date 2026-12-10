@@ -6,6 +6,7 @@ from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import datetime as dt
 import json
+import ipaddress
 import ntpath
 import os
 from pathlib import Path
@@ -27,6 +28,9 @@ PROVIDER = "linux-manager-cliproxyapi"
 FILES = ("config.toml", "linux-manager-cliproxyapi.key", "linux-manager-cliproxyapi-models.json")
 LOGIN_STATE_FILE = "cliproxyapi-login-state.json"
 CODEX_FILES = (*FILES, LOGIN_STATE_FILE)
+MAGPIE_PROVIDER = "cliproxyapi-config-magpie"
+MAGPIE_FILES = ("config.toml", "magpie-config.key", "magpie-config-models.json")
+MAGPIE_CODEX_FILES = (*MAGPIE_FILES, LOGIN_STATE_FILE)
 MAX_LOCAL_BYTES = 4 * 1024 * 1024
 MODEL_SETTINGS = {"model_reasoning_effort", "model_reasoning_summary", "model_verbosity",
                   "model_context_window", "model_auto_compact_token_limit"}
@@ -74,17 +78,37 @@ def _text(value, label, limit=1024):
     return value
 
 
-def _url(value):
+def _url(value, *, allow_loopback=False):
     _text(value, "接口地址", 2048)
     try:
         parsed = urllib.parse.urlsplit(value)
-        valid = (parsed.scheme == "https" and parsed.hostname and parsed.port != 0
+        local = parsed.hostname == "localhost"
+        if parsed.hostname and not local:
+            try:
+                local = ipaddress.ip_address(parsed.hostname).is_loopback
+            except ValueError:
+                pass
+        valid = ((parsed.scheme == "https" or (allow_loopback and parsed.scheme == "http" and local))
+                 and parsed.hostname and parsed.port != 0
                  and parsed.path.rstrip("/").endswith("/v1")
                  and not (parsed.username or parsed.password or parsed.query or parsed.fragment))
     except ValueError:
         valid = False
     if not valid:
-        raise ConfigError("接口地址必须是 HTTPS 地址，并以 /v1 结尾。")
+        raise ConfigError("接口地址必须是 HTTPS 地址（Magpie 本机回环可用 HTTP），并以 /v1 结尾。")
+
+
+def connection_source(payload: dict) -> str:
+    source = payload.get("source", "cliproxyapi")
+    if source not in ("cliproxyapi", "magpie"):
+        raise ConfigError("不支持的模型来源。")
+    return source
+
+
+def codex_files(source: str = "cliproxyapi") -> tuple[str, ...]:
+    if source not in ("cliproxyapi", "magpie"):
+        raise ConfigError("不支持的模型来源。")
+    return MAGPIE_CODEX_FILES if source == "magpie" else CODEX_FILES
 
 
 def _settings(values, allowed):
@@ -104,9 +128,10 @@ def _settings(values, allowed):
 
 def validate_connection(payload: dict) -> dict:
     expected = {"kind", "version", "base_url", "api_key", "model", "catalog", "model_settings", "provider_settings"}
-    if not isinstance(payload, dict) or set(payload) != expected or payload.get("kind") != "connection" or type(payload.get("version")) is not int or payload["version"] != 1:
+    if (not isinstance(payload, dict) or not expected <= set(payload) or set(payload) - expected - {"source"}
+            or payload.get("kind") != "connection" or type(payload.get("version")) is not int or payload["version"] != 1):
         raise ConfigError("不是受支持的线路配置。")
-    _url(payload["base_url"])
+    _url(payload["base_url"], allow_loopback=connection_source(payload) == "magpie")
     _text(payload["api_key"], "API 密钥", 8192)
     _text(payload["model"], "默认模型")
     _settings(payload["model_settings"], MODEL_SETTINGS)
@@ -154,8 +179,8 @@ def effective_model_settings(payload: dict) -> dict:
     return settings
 
 
-def credential_auth(directory: Path, platform: str | None = None) -> dict:
-    key_path = directory / FILES[1]
+def credential_auth(directory: Path, platform: str | None = None, *, source="cliproxyapi") -> dict:
+    key_path = directory / codex_files(source)[1]
     if (platform or sys.platform) == "win32":
         # EncodedCommand passes the path as a literal, even with quotes or shell metacharacters.
         literal = str(key_path).replace("'", "''")
@@ -209,6 +234,9 @@ def needs_codex_recovery(original: bytes | None) -> bool:
 
 def render_config(original: bytes | None, payload: dict, directory: Path, platform=None) -> bytes:
     validate_connection(payload)
+    source = connection_source(payload)
+    files = codex_files(source)
+    provider_id = MAGPIE_PROVIDER if source == "magpie" else PROVIDER
     try:
         document, _ = _codex_document(original)
         providers = document.get("model_providers", {})
@@ -227,18 +255,19 @@ def render_config(original: bytes | None, payload: dict, directory: Path, platfo
                 raise ConfigError("目标客户端的新会话配置格式错误。")
             new_thread["model"] = payload["model"]
             new_thread.pop("reasoning_effort", None)
-        document["model_provider"] = PROVIDER
-        document["model_catalog_json"] = str(directory / FILES[2])
+        document["model_provider"] = provider_id
+        document["model_catalog_json"] = str(directory / files[2])
         for key, value in effective_model_settings(payload).items():
             document[key] = value
         if "model_providers" not in document:
             document["model_providers"] = tomlkit.table()
-        provider = {"name": "CLIProxyAPI", "base_url": payload["base_url"], "wire_api": "responses",
-                    **payload["provider_settings"], "auth": credential_auth(directory, platform)}
-        document["model_providers"][PROVIDER] = provider
+        provider = {"name": "Magpie" if source == "magpie" else "CLIProxyAPI",
+                    "base_url": payload["base_url"], "wire_api": "responses",
+                    **payload["provider_settings"], "auth": credential_auth(directory, platform, source=source)}
+        document["model_providers"][provider_id] = provider
         output = tomlkit.dumps(document).encode("utf-8")
         checked = tomllib.loads(output.decode("utf-8"))
-        if checked["model_provider"] != PROVIDER or checked["model"] != payload["model"]:
+        if checked["model_provider"] != provider_id or checked["model"] != payload["model"]:
             raise ValueError()
         return output
     except (ValueError, UnicodeError, TypeError, KeyError, tomlkit.exceptions.ParseError, RecursionError):
@@ -264,9 +293,9 @@ def _login_state(content: bytes | None) -> dict:
     try:
         state = json.loads(content) if content is not None else {"version": 1}
         if (not isinstance(state, dict) or type(state.get("version")) is not int or state["version"] != 1
-                or set(state) - {"version", "oauth", "cliproxyapi"}):
+                or set(state) - {"version", "oauth", "cliproxyapi", "magpie"}):
             raise ValueError()
-        for mode in ("oauth", "cliproxyapi"):
+        for mode in ("oauth", "cliproxyapi", "magpie"):
             if mode not in state:
                 continue
             route = state[mode]
@@ -282,7 +311,7 @@ def _login_state(content: bytes | None) -> dict:
                         _text(item, "新会话模型设置")
                 else:
                     _text(value, "登录方式配置", 8192)
-            expected = PROVIDER if mode == "cliproxyapi" else "openai"
+            expected = {"cliproxyapi": PROVIDER, "magpie": MAGPIE_PROVIDER, "oauth": "openai"}[mode]
             if route.get("model_provider", "openai") != expected:
                 raise ValueError()
         return state
@@ -298,7 +327,7 @@ def _remember_login(document, state: dict) -> None:
         effective.update({key: deepcopy(value) for key, value in profile.items()
                           if key in LOGIN_SETTINGS})
     provider = effective.get("model_provider", "openai")
-    mode = "cliproxyapi" if provider == PROVIDER else "oauth" if provider == "openai" else None
+    mode = {PROVIDER: "cliproxyapi", MAGPIE_PROVIDER: "magpie", "openai": "oauth"}.get(provider)
     if mode is not None:
         route = {key: deepcopy(effective[key]) for key in sorted(LOGIN_SETTINGS) if key in effective}
         new_thread = effective.get("models", {}).get("new_thread", {})
@@ -315,6 +344,7 @@ def _encode_login_state(state: dict) -> bytes:
 
 
 def render_codex_import(before: dict, payload: dict, directory: Path) -> dict[str, bytes]:
+    files = codex_files(connection_source(payload))
     original = before.get(FILES[0])
     saved = before.get(LOGIN_STATE_FILE)
     state = _login_state(saved["data"] if saved else None)
@@ -330,46 +360,50 @@ def render_codex_import(before: dict, payload: dict, directory: Path) -> dict[st
     document = _login_document(output)
     document.pop("forced_login_method", None)
     _remember_login(document, state)
-    return {FILES[0]: tomlkit.dumps(document).encode("utf-8"),
-            FILES[1]: payload["api_key"].encode("utf-8"),
-            FILES[2]: (json.dumps(payload["catalog"], ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    return {files[0]: tomlkit.dumps(document).encode("utf-8"),
+            files[1]: payload["api_key"].encode("utf-8"),
+            files[2]: (json.dumps(payload["catalog"], ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
             LOGIN_STATE_FILE: _encode_login_state(state)}
 
 
 def _login_states(before: dict, mode: str, directory: Path) -> dict:
-    if mode not in ("oauth", "cliproxyapi"):
+    if mode not in ("oauth", "cliproxyapi", "magpie"):
         raise ConfigError("不支持的 Codex 登录方式。")
+    source = "magpie" if mode == "magpie" else "cliproxyapi"
+    files = codex_files(source)
+    provider_id = MAGPIE_PROVIDER if mode == "magpie" else PROVIDER
+    label = "Magpie" if mode == "magpie" else "CLIProxyAPI"
     original, saved = before[FILES[0]], before[LOGIN_STATE_FILE]
     document = _login_document(original["data"] if original else None)
     state = _login_state(saved["data"] if saved else None)
     _remember_login(document, state)
     _encode_login_state(state)
-    if mode == "cliproxyapi":
-        if (mode not in state or not before[FILES[1]] or not before[FILES[2]]
-                or not isinstance(document.get("model_providers", {}).get(PROVIDER), dict)):
-            raise ConfigError("没有可用的 CLIProxyAPI 配置，请先一键导入一次模型。")
+    if mode != "oauth":
+        if (mode not in state or not before[files[1]] or not before[files[2]]
+                or not isinstance(document.get("model_providers", {}).get(provider_id), dict)):
+            raise ConfigError("没有可用的 " + label + " 配置，请先一键导入一次模型。")
         # Validate our retained catalog before selecting it again.
         try:
-            catalog = json.loads(before[FILES[2]]["data"])
-            provider = document["model_providers"][PROVIDER].unwrap()
+            catalog = json.loads(before[files[2]]["data"])
+            provider = document["model_providers"][provider_id].unwrap()
             route = state[mode]
-            validate_connection({"kind": "connection", "version": 1, "base_url": provider.get("base_url"),
-                "api_key": before[FILES[1]]["data"].decode("utf-8"), "catalog": catalog,
+            validate_connection({"kind": "connection", "version": 1, "source": source, "base_url": provider.get("base_url"),
+                "api_key": before[files[1]]["data"].decode("utf-8"), "catalog": catalog,
                 "model": route.get("model"), "model_settings": {key: route[key] for key in MODEL_SETTINGS if key in route},
                 "provider_settings": {key: provider[key] for key in PROVIDER_SETTINGS if key in provider}})
-            if provider.get("wire_api") != "responses" or provider.get("auth") != credential_auth(directory):
+            if provider.get("wire_api") != "responses" or provider.get("auth") != credential_auth(directory, source=source):
                 raise ValueError()
         except (ValueError, TypeError, UnicodeError, ConfigError):
-            raise ConfigError("CLIProxyAPI 配置、密钥或模型目录不可用，请重新导入模型。") from None
+            raise ConfigError(label + " 配置、密钥或模型目录不可用，请重新导入模型。") from None
     route = state.get(mode, {})
     for key in sorted(LOGIN_SETTINGS | {"profile", "forced_login_method"}):
         document.pop(key, None)
     document.update({key: value for key, value in route.items() if key != "new_thread"})
-    document["model_provider"] = "openai" if mode == "oauth" else PROVIDER
+    document["model_provider"] = "openai" if mode == "oauth" else provider_id
     if mode == "oauth":
         document["forced_login_method"] = "chatgpt"
     else:
-        document["model_catalog_json"] = str(directory / FILES[2])
+        document["model_catalog_json"] = str(directory / files[2])
     models = document.get("models", {})
     new_thread = models.get("new_thread", {})
     for key in ("model", "reasoning_effort"):
@@ -390,14 +424,15 @@ def _login_states(before: dict, mode: str, directory: Path) -> dict:
 def switch_codex_login(directory: Path, mode: str, password: str | None = None,
                        *, backup=True, backup_path: Path | None = None) -> Path | None:
     directory = directory.expanduser().absolute()
-    before = _snapshot(directory, CODEX_FILES)
+    files = codex_files("magpie" if mode == "magpie" else "cliproxyapi")
+    before = _snapshot(directory, files)
     desired = _login_states(before, mode, directory)
-    return _commit(directory, before, desired, password, CODEX_FILES, backup=backup, backup_path=backup_path)
+    return _commit(directory, before, desired, password, files, backup=backup, backup_path=backup_path)
 
 
 def validate_codex_login(directory: Path, mode: str) -> None:
     directory = directory.expanduser().absolute()
-    _login_states(_snapshot(directory, CODEX_FILES), mode, directory)
+    _login_states(_snapshot(directory, codex_files("magpie" if mode == "magpie" else "cliproxyapi")), mode, directory)
 
 
 def _snapshot(directory: Path, files=CODEX_FILES) -> dict:
@@ -470,7 +505,8 @@ def _backup_states(payload: dict, files=CODEX_FILES) -> dict:
 
 
 def _commit(directory: Path, before: dict, desired: dict, password: str | None, files=CODEX_FILES,
-            agent="codex", *, backup=True, backup_path: Path | None = None) -> Path | None:
+            agent="codex", *, backup=True, backup_path: Path | None = None,
+            source="cliproxyapi", protected_files=()) -> Path | None:
     # Bind a restore to its original folder; portable connections are handled separately.
     if backup:
         if backup_path is None:
@@ -478,12 +514,17 @@ def _commit(directory: Path, before: dict, desired: dict, password: str | None, 
             backup_path = directory / "cliproxy-config-backups" / (identifier + ".cproxybackup")
         backup_path = backup_path.expanduser().absolute()
         safe_path(backup_path)
-        if backup_path.resolve() in {(directory / name).resolve() for name in (*files, "auth.json")}:
+        protected = {*files, *protected_files, "auth.json"}
+        if agent == "codex":
+            protected.update((*CODEX_FILES, *MAGPIE_CODEX_FILES))
+        if backup_path.resolve() in {(directory / name).resolve() for name in protected}:
             raise ConfigError("备份不能覆盖目标软件的配置文件。")
         snapshot = _snapshot_payload(before)
         snapshot["directory"] = str(directory)
         if agent != "codex":
             snapshot["agent"] = agent
+        if source == "magpie":
+            snapshot["source"] = source
         content = encrypt(snapshot, password) if password is not None else encode_document(snapshot)
         atomic_write(backup_path, content.encode("utf-8"))
     else:
@@ -566,5 +607,10 @@ def restore_backup(directory: Path, content: str | bytes, password: str | None =
     if payload.get("directory") != str(directory):
         raise ConfigError("恢复备份只能应用于生成它的原配置目录。跨电脑请使用导出的线路配置。")
     payload.pop("directory")
-    desired = _backup_states(payload)
-    return _commit(directory, _snapshot(directory), desired, password, backup_path=backup_path)
+    source = payload.pop("source", "cliproxyapi")
+    files = codex_files(source)
+    if set(payload.get("files", {})) == set(MAGPIE_CODEX_FILES):
+        files = MAGPIE_CODEX_FILES
+    desired = _backup_states(payload, files)
+    return _commit(directory, _snapshot(directory, files), desired, password, files,
+                   backup_path=backup_path, source="magpie" if files == MAGPIE_CODEX_FILES else "cliproxyapi")

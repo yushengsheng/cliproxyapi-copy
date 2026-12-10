@@ -6,16 +6,63 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 from cliproxy_config.browser import (BrowserUnavailable, _capture_state, _native_eval,
+                                     _InitialPageLoad, _local_magpie_available,
                                      browser_main, read_builtin, read_native)
 from cliproxy_config.crypto import ConfigError
 
 
 class BrowserStateTests(unittest.TestCase):
+    def test_magpie_terminal_failure_is_sanitized_and_not_retried_as_login(self):
+        failed = {'status': 'failed', 'reason': 'magpie_key_required',
+                  'keys': ['fixture-private'], 'message': 'fixture-private'}
+        self.assertEqual(_capture_state(failed, source='magpie'),
+                         {'status': 'failed', 'reason': 'magpie_key_required'})
+        self.assertEqual(_capture_state({'status': 'failed', 'reason': 'fixture-private'}, source='magpie'),
+                         {'status': 'failed', 'reason': 'invalid_config'})
+        self.assertEqual(_capture_state(failed)['status'], 'waiting')
+        with mock.patch('cliproxy_config.browser.sys.platform', 'darwin'), \
+             mock.patch('cliproxy_config.browser._native_eval', side_effect=[{}, failed, {}]):
+            with self.assertRaisesRegex(ConfigError, '普通客户端 Key') as error:
+                read_native('https://fixture.invalid/admin/', 'Chrome', 'https://fixture.invalid', source='magpie')
+        self.assertNotIsInstance(error.exception, BrowserUnavailable)
+        self.assertNotIn('fixture-private', str(error.exception))
+
+    def test_builtin_reports_terminal_magpie_failure_without_cancel_or_extra_window(self):
+        def launch(arguments, **kwargs):
+            Path(arguments[5]).write_text('{"status":"failed","reason":"magpie_key_required","message":"fixture-private"}')
+            return mock.Mock()
+        with mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=launch) as process:
+            with self.assertRaisesRegex(ConfigError, '普通客户端 Key') as error:
+                read_builtin('https://fixture.invalid/admin/', 'https://fixture.invalid', source='magpie')
+        self.assertNotIn('已取消', str(error.exception))
+        self.assertNotIn('fixture-private', str(error.exception))
+        process.assert_called_once()
+
+    def test_magpie_worker_commits_terminal_failure_and_closes_its_capture_window(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            output = root / 'result.json'
+            webview = mock.MagicMock()
+            window = webview.create_window.return_value
+            window.evaluate_js.return_value = {'status': 'failed', 'reason': 'magpie_key_required',
+                                               'keys': ['fixture-private']}
+            event = mock.Mock()
+            event.wait.side_effect = [False, True]
+            webview.start.side_effect = lambda capture, **kwargs: capture()
+            with mock.patch.dict(sys.modules, {'webview': webview}), \
+                 mock.patch('cliproxy_config.browser.Path.home', return_value=root), \
+                 mock.patch('cliproxy_config.browser.threading.Event', return_value=event):
+                browser_main(['https://fixture.invalid/admin/', 'https://fixture.invalid', str(output), '--magpie'])
+            self.assertEqual(json.loads(output.read_bytes()), {'status': 'failed', 'reason': 'magpie_key_required'})
+            window.destroy.assert_called_once()
+            self.assertNotIn('fixture-private', output.read_text())
+
     def test_capture_result_only_returns_client_keys_or_known_reason_codes(self):
         result = _capture_state({'status': 'ok', 'keys': ['fixture-client'],
                                  'managementKey': 'fixture-management', 'cookie': 'fixture-cookie'})
@@ -221,3 +268,273 @@ class BrowserReaderTests(unittest.TestCase):
                     self.assertEqual(output.stat().st_mode & 0o777,0o600)
                 finally:
                     server.shutdown();server.server_close();thread.join(timeout=2)
+
+
+class InitialPageLoadTests(unittest.TestCase):
+    def guard(self):
+        window = mock.Mock()
+        window.events.loaded.is_set.return_value = False
+        finished = mock.Mock()
+        finished.wait.return_value = False
+        failed = mock.Mock()
+        return _InitialPageLoad(window, 'https://fixture.invalid/login#entry', finished, failed), window, finished, failed
+
+    def test_missing_initial_load_expires_without_evaluating_javascript(self):
+        guard, window, finished, failed = self.guard()
+        with mock.patch('cliproxy_config.browser.time.monotonic', side_effect=[0, 15.01]):
+            guard.on_shown()
+        failed.assert_called_once_with()
+        window.evaluate_js.assert_not_called()
+        self.assertTrue(guard.failed)
+        guard.on_response(SimpleNamespace(url='https://fixture.invalid/login', status_code=500))
+        failed.assert_called_once()
+
+    def test_loaded_login_form_has_no_login_time_limit(self):
+        guard, window, finished, failed = self.guard()
+        guard.on_loaded()
+        with mock.patch('cliproxy_config.browser.time.monotonic', return_value=1000) as clock:
+            guard.on_shown()
+        clock.assert_called_once()
+        failed.assert_not_called()
+        window.load_html.assert_not_called()
+
+    def test_closed_window_wakes_watchdog_without_late_failure(self):
+        guard, window, finished, failed = self.guard()
+        def close(_):
+            guard.cancel()
+            return True
+        finished.wait.side_effect = close
+        guard.on_shown()
+        failed.assert_not_called()
+        window.load_html.assert_not_called()
+
+    def test_native_login_status_and_api_errors_do_not_replace_the_login_page(self):
+        guard, _, _, failed = self.guard()
+        for url, status in [('https://fixture.invalid/login', 401), ('https://fixture.invalid/login', 403),
+                            ('https://fixture.invalid/api/state', 401), ('https://fixture.invalid/api/state', 500),
+                            ('https://other.invalid/login', 500)]:
+            guard.on_response(SimpleNamespace(url=url, status_code=status))
+        failed.assert_not_called()
+        guard.on_response(SimpleNamespace(url='https://fixture.invalid/login', status_code=503))
+        failed.assert_called_once()
+
+    def test_only_exact_http_loopback_endpoint_gets_an_unauthenticated_tcp_probe(self):
+        connection = mock.MagicMock()
+        with mock.patch('cliproxy_config.browser.socket.create_connection', return_value=connection) as connect:
+            self.assertTrue(_local_magpie_available('http://127.0.0.1:51595/'))
+            connect.assert_called_once_with(('127.0.0.1', 51595), timeout=3)
+            connection.__exit__.assert_called_once()
+        for page in ('https://127.0.0.1:51595/', 'http://fixture.invalid/', 'https://fixture.invalid/'):
+            with self.subTest(page=page), mock.patch('cliproxy_config.browser.socket.create_connection') as connect:
+                self.assertTrue(_local_magpie_available(page))
+                connect.assert_not_called()
+        with mock.patch('cliproxy_config.browser.socket.create_connection', side_effect=ConnectionRefusedError('fixture-private')):
+            self.assertFalse(_local_magpie_available('http://127.0.0.1:51595/'))
+
+    def test_refused_local_magpie_connection_returns_fixed_reason_without_opening_window(self):
+        for login_only in (False, True):
+            with self.subTest(login_only=login_only), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary).resolve() / 'result.json'
+                webview = mock.MagicMock()
+                args = ['http://127.0.0.1:51595/', 'http://127.0.0.1:51595', str(output), '--magpie']
+                if login_only:
+                    args.append('--login-only')
+                with mock.patch.dict(sys.modules, {'webview': webview}), \
+                        mock.patch('cliproxy_config.browser._local_magpie_available', return_value=False), \
+                        mock.patch('cliproxy_config.browser._reader_script') as reader:
+                    browser_main(args)
+                self.assertEqual(json.loads(output.read_bytes()), {'status': 'waiting', 'reason': 'magpie_connection_failed'})
+                webview.create_window.assert_not_called()
+                reader.assert_not_called()
+                self.assertNotIn('127.0.0.1', output.read_text())
+
+    def test_parent_reports_fixed_page_and_connection_failures_for_both_modes(self):
+        for login_only in (False, True):
+            for reason, expected in (('page_load_failed', '后台页面未能加载'),
+                                     ('magpie_connection_failed', '本地后台未运行或地址已过期')):
+                def child(arguments, **kwargs):
+                    Path(arguments[5]).write_text(json.dumps({'status': 'cancelled', 'reason': reason,
+                                                              'message': 'fixture-private', 'cookie': 'fixture-cookie'}))
+                    return mock.Mock()
+                with self.subTest(login_only=login_only, reason=reason), \
+                        mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=child):
+                    with self.assertRaisesRegex(ConfigError, expected) as error:
+                        read_builtin('http://127.0.0.1:51595/', 'http://127.0.0.1:51595', source='magpie', login_only=login_only)
+                    self.assertNotIn('fixture-private', str(error.exception))
+                    self.assertNotIn('fixture-cookie', str(error.exception))
+
+    def test_worker_preserves_failure_until_user_closes_both_window_modes(self):
+        class Hook:
+            def __init__(self):
+                self.callbacks = []
+                self.set = False
+            def __iadd__(self, callback):
+                self.callbacks.append(callback)
+                return self
+            def is_set(self):
+                return self.set
+            def emit(self, *args):
+                self.set = True
+                for callback in self.callbacks:
+                    callback(*args)
+        for login_only in (False, True):
+            with self.subTest(login_only=login_only), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                output = root / 'result.json'
+                webview = mock.MagicMock()
+                window = webview.create_window.return_value
+                window.events = SimpleNamespace(shown=Hook(), loaded=Hook(), response_received=Hook(), closed=Hook())
+                def start(*args, **kwargs):
+                    window.events.response_received.emit(SimpleNamespace(url='https://fixture.invalid/login', status_code=503,
+                                                                          headers={'private': 'fixture-private'}))
+                    if args:
+                        args[0]()
+                    window.destroy.assert_not_called()
+                    window.events.closed.emit()
+                webview.start.side_effect = start
+                args = ['https://fixture.invalid/login', 'https://fixture.invalid', str(output), '--magpie']
+                if login_only:
+                    args.append('--login-only')
+                with mock.patch.dict(sys.modules, {'webview': webview}), \
+                        mock.patch('cliproxy_config.browser.Path.home', return_value=root):
+                    browser_main(args)
+                self.assertEqual(json.loads(output.read_bytes()), {'status': 'cancelled', 'reason': 'page_load_failed'})
+                window.load_html.assert_called_once()
+                window.evaluate_js.assert_not_called()
+                html = window.load_html.call_args.args[0]
+                self.assertIn('关闭此窗口', html)
+                self.assertNotIn('fixture.invalid', html)
+                self.assertNotIn('fixture-private', html)
+                window.destroy.assert_not_called()
+
+
+class BrowserResultLifecycleTests(unittest.TestCase):
+    def test_wait_error_reaps_the_owned_helper_without_exposing_exception(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        with mock.patch('cliproxy_config.browser.subprocess.Popen', return_value=process), \
+                mock.patch('cliproxy_config.browser._wait_browser_result',
+                           side_effect=OSError('fixture-private')):
+            with self.assertRaisesRegex(ConfigError, '无法启动内置登录窗口') as error:
+                read_builtin('https://fixture.invalid/', 'https://fixture.invalid')
+        self.assertNotIn('fixture-private', str(error.exception))
+        process.terminate.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=5)
+
+    def test_interrupted_wait_reaps_only_its_actual_child(self):
+        launch = subprocess.Popen
+        children = []
+        def own_child(*args, **kwargs):
+            child = launch([sys.executable, '-c', 'import time; time.sleep(30)'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            children.append(child)
+            return child
+        try:
+            with mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=own_child), \
+                    mock.patch('cliproxy_config.browser._wait_browser_result', side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    read_builtin('https://fixture.invalid/', 'https://fixture.invalid')
+            self.assertIsNotNone(children[0].poll())
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+
+    def test_committed_result_gets_three_seconds_to_exit_naturally(self):
+        process = mock.Mock()
+        def launch(arguments, **kwargs):
+            Path(arguments[5]).write_text('{"status":"ok","keys":["fixture-client"]}')
+            return process
+        with mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=launch):
+            self.assertEqual(read_builtin('https://fixture.invalid/', 'https://fixture.invalid'),
+                             {'status': 'ok', 'keys': ['fixture-client']})
+        process.wait.assert_called_once_with(timeout=3)
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+
+    def test_committed_failure_reaps_hung_helper_and_preserves_fixed_reason(self):
+        process = mock.Mock()
+        process.wait.side_effect = [subprocess.TimeoutExpired('fixture', 3), 0]
+        def launch(arguments, **kwargs):
+            Path(arguments[5]).write_text(json.dumps({'status': 'cancelled', 'reason': 'page_load_failed',
+                                                     'message': 'fixture-private'}))
+            return process
+        with mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=launch):
+            with self.assertRaisesRegex(ConfigError, '后台页面未能加载') as error:
+                read_builtin('https://fixture.invalid/', 'https://fixture.invalid', source='magpie', login_only=True)
+        self.assertNotIn('fixture-private', str(error.exception))
+        self.assertEqual(process.wait.call_args_list, [mock.call(timeout=3), mock.call(timeout=5)])
+        process.terminate.assert_called_once()
+        process.kill.assert_not_called()
+
+    def test_committed_result_kills_only_its_helper_when_terminate_is_insufficient(self):
+        process = mock.Mock()
+        process.wait.side_effect = [subprocess.TimeoutExpired('fixture', 3), subprocess.TimeoutExpired('fixture', 5), 0]
+        def launch(arguments, **kwargs):
+            Path(arguments[5]).write_text('{"status":"ok","keys":["fixture-client"]}')
+            return process
+        with mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=launch):
+            self.assertEqual(read_builtin('https://fixture.invalid/', 'https://fixture.invalid')['keys'], ['fixture-client'])
+        process.terminate.assert_called_once()
+        process.kill.assert_called_once()
+        self.assertEqual(process.wait.call_args_list, [mock.call(timeout=3), mock.call(timeout=5), mock.call(timeout=5)])
+
+    def test_login_only_has_no_deadline_before_the_user_closes_and_commits(self):
+        process = mock.Mock()
+        pending = {'polls': 0}
+        def launch(arguments, **kwargs):
+            output = Path(arguments[5])
+            def wait(*, timeout):
+                if timeout == .2:
+                    pending['polls'] += 1
+                    if pending['polls'] == 4:
+                        output.write_text('{"status":"closed"}')
+                    raise subprocess.TimeoutExpired('fixture', timeout)
+                self.assertEqual(timeout, 3)
+                return 0
+            process.wait.side_effect = wait
+            return process
+        with mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=launch), \
+                mock.patch('cliproxy_config.browser.time.monotonic', side_effect=AssertionError('login-only has no total clock')):
+            self.assertEqual(read_builtin('https://fixture.invalid/', 'https://fixture.invalid', source='magpie', login_only=True),
+                             {'status': 'closed'})
+        self.assertEqual(pending['polls'], 4)
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+
+    def test_regular_capture_still_stops_at_its_total_three_hundred_second_deadline(self):
+        process = mock.Mock()
+        process.wait.side_effect = [subprocess.TimeoutExpired('fixture', .2), 0]
+        with mock.patch('cliproxy_config.browser.subprocess.Popen', return_value=process), \
+                mock.patch('cliproxy_config.browser.time.monotonic', side_effect=[0, 0, 301]):
+            with self.assertRaisesRegex(ConfigError, '等待登录超时'):
+                read_builtin('https://fixture.invalid/', 'https://fixture.invalid')
+        process.terminate.assert_called_once()
+        process.kill.assert_not_called()
+        self.assertEqual(process.wait.call_args_list, [mock.call(timeout=.2), mock.call(timeout=5)])
+
+    def test_child_exit_and_result_commit_during_poll_need_no_extra_grace_wait(self):
+        process = mock.Mock()
+        def launch(arguments, **kwargs):
+            def wait(*, timeout):
+                Path(arguments[5]).write_text('{"status":"closed"}')
+                return 0
+            process.wait.side_effect = wait
+            return process
+        with mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=launch):
+            self.assertEqual(read_builtin('https://fixture.invalid/', 'https://fixture.invalid', source='magpie', login_only=True),
+                             {'status': 'closed'})
+        process.wait.assert_called_once_with(timeout=.2)
+        process.terminate.assert_not_called()
+
+    def test_exit_race_after_grace_still_reaps_without_losing_result(self):
+        process = mock.Mock()
+        process.wait.side_effect = [subprocess.TimeoutExpired('fixture', 3), 0]
+        process.terminate.side_effect = ProcessLookupError('already exited')
+        def launch(arguments, **kwargs):
+            Path(arguments[5]).write_text('{"status":"ok","keys":["fixture-client"]}')
+            return process
+        with mock.patch('cliproxy_config.browser.subprocess.Popen', side_effect=launch):
+            self.assertEqual(read_builtin('https://fixture.invalid/', 'https://fixture.invalid')['keys'], ['fixture-client'])
+        process.wait.assert_has_calls([mock.call(timeout=3), mock.call(timeout=5)])

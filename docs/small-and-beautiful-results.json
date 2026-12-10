@@ -1,0 +1,959 @@
+{
+  "schema": 1,
+  "date": "2026-12-10",
+  "baseline_tests": {
+    "ran": 607,
+    "passed": 603,
+    "skipped": 4,
+    "elapsed_seconds": 68.999,
+    "additional_official_catalog_test_passed": true
+  },
+  "final_tests": {
+    "ran": 650,
+    "passed": 647,
+    "skipped": 3,
+    "elapsed_seconds": 69.023,
+    "official_catalog_enabled": true
+  },
+  "network_inference_sent": false,
+  "runtime_dependencies_added": false,
+  "sync": {
+    "128": {
+      "before": {
+        "scenario": "idle full sync cycle of all synthetic API instances",
+        "environment": {
+          "python": "3.13.9",
+          "system": "Darwin",
+          "architecture": "arm64",
+          "instances": 3,
+          "common_settings": 128,
+          "config_bytes": 4490,
+          "samples": 7,
+          "iterations_per_sample": 3,
+          "runtime_sha256": "120b4b0120a75ece5bde9c4c92b8c71e6dd961b6db050b2e6f9abebc23c9cd22"
+        },
+        "wall_cycle": {
+          "median_ms": 50.384624977596104,
+          "p95_ms": 51.439166689912476,
+          "samples_ms": [
+            50.384624977596104,
+            49.978985994433366,
+            50.679388999318085,
+            51.439166689912476,
+            48.57052800556024,
+            50.49801400552193,
+            49.508111008132495
+          ]
+        },
+        "cpu_cycle": {
+          "median_ms": 50.36466666666667,
+          "p95_ms": 51.379333333333335,
+          "samples_ms": [
+            50.36466666666667,
+            49.933666666666674,
+            50.63966666666666,
+            51.379333333333335,
+            48.54399999999999,
+            50.43566666666669,
+            49.48733333333337
+          ]
+        },
+        "toml_parse_calls": 126,
+        "sync_calls": 63,
+        "cached_config_bytes_total": 0,
+        "cached_config_bytes_largest_instance": 0,
+        "all_statuses_ok": true,
+        "temporary_profiles_removed_on_return": true
+      },
+      "after": {
+        "scenario": "idle full sync cycle of all synthetic API instances",
+        "environment": {
+          "python": "3.13.9",
+          "system": "Darwin",
+          "architecture": "arm64",
+          "instances": 3,
+          "common_settings": 128,
+          "config_bytes": 4490,
+          "samples": 7,
+          "iterations_per_sample": 3,
+          "runtime_sha256": "316f9bccc50a902c6794471e478161f4f2b708cb33e1c147b538ab1f5145c78f"
+        },
+        "wall_cycle": {
+          "median_ms": 3.5844582986707487,
+          "p95_ms": 3.6927640127638974,
+          "samples_ms": [
+            3.6639443521077433,
+            3.567722005148729,
+            3.5844582986707487,
+            3.6751109873875976,
+            3.6927640127638974,
+            3.49576398730278,
+            3.471999972437819
+          ]
+        },
+        "cpu_cycle": {
+          "median_ms": 3.5826666666666696,
+          "p95_ms": 3.686000000000004,
+          "samples_ms": [
+            3.6623333333333323,
+            3.5679999999999974,
+            3.5826666666666696,
+            3.675333333333327,
+            3.686000000000004,
+            3.494666666666664,
+            3.467333333333331
+          ]
+        },
+        "toml_parse_calls": 0,
+        "sync_calls": 63,
+        "cached_config_bytes_total": 27483,
+        "cached_config_bytes_largest_instance": 9161,
+        "all_statuses_ok": true,
+        "temporary_profiles_removed_on_return": true
+      }
+    },
+    "16": {
+      "before": {
+        "scenario": "idle full sync cycle of all synthetic API instances",
+        "environment": {
+          "python": "3.13.9",
+          "system": "Darwin",
+          "architecture": "arm64",
+          "instances": 3,
+          "common_settings": 16,
+          "config_bytes": 626,
+          "samples": 7,
+          "iterations_per_sample": 3,
+          "runtime_sha256": "120b4b0120a75ece5bde9c4c92b8c71e6dd961b6db050b2e6f9abebc23c9cd22"
+        },
+        "wall_cycle": {
+          "median_ms": 10.204874988024434,
+          "p95_ms": 10.951736321051916,
+          "samples_ms": [
+            10.42115269228816,
+            10.204874988024434,
+            10.529222316108644,
+            10.061986356352767,
+            9.937916649505496,
+            10.951736321051916,
+            10.151819364788631
+          ]
+        },
+        "cpu_cycle": {
+          "median_ms": 10.200666666666669,
+          "p95_ms": 10.924000000000007,
+          "samples_ms": [
+            10.419333333333336,
+            10.200666666666669,
+            10.526333333333332,
+            10.055666666666665,
+            9.928999999999993,
+            10.924000000000007,
+            10.141333333333336
+          ]
+        },
+        "toml_parse_calls": 126,
+        "sync_calls": 63,
+        "cached_config_bytes_total": 0,
+        "cached_config_bytes_largest_instance": 0,
+        "all_statuses_ok": true,
+        "temporary_profiles_removed_on_return": true
+      },
+      "after": {
+        "scenario": "idle full sync cycle of all synthetic API instances",
+        "environment": {
+          "python": "3.13.9",
+          "system": "Darwin",
+          "architecture": "arm64",
+          "instances": 3,
+          "common_settings": 16,
+          "config_bytes": 626,
+          "samples": 7,
+          "iterations_per_sample": 3,
+          "runtime_sha256": "316f9bccc50a902c6794471e478161f4f2b708cb33e1c147b538ab1f5145c78f"
+        },
+        "wall_cycle": {
+          "median_ms": 3.4086526526759067,
+          "p95_ms": 3.5349443399657807,
+          "samples_ms": [
+            3.3449860056862235,
+            3.493138666575154,
+            3.4681250108405948,
+            3.5349443399657807,
+            3.4086526526759067,
+            3.3840140094980597,
+            3.282874977837006
+          ]
+        },
+        "cpu_cycle": {
+          "median_ms": 3.403666666666666,
+          "p95_ms": 3.508333333333335,
+          "samples_ms": [
+            3.340666666666668,
+            3.486333333333332,
+            3.465333333333334,
+            3.508333333333335,
+            3.403666666666666,
+            3.3796666666666604,
+            3.2793333333333377
+          ]
+        },
+        "toml_parse_calls": 0,
+        "sync_calls": 63,
+        "cached_config_bytes_total": 4299,
+        "cached_config_bytes_largest_instance": 1433,
+        "all_statuses_ok": true,
+        "temporary_profiles_removed_on_return": true
+      }
+    }
+  },
+  "entry_imports": {
+    "schema": 1,
+    "conditions": {
+      "runtime": "source Python",
+      "cache": "warm filesystem",
+      "repeats_per_case": 7,
+      "fresh_process_per_sample": true,
+      "window_creation_blocked": true,
+      "child_creation_blocked": true,
+      "native_browser_import_blocked": true,
+      "background_handlers": "no-op stubs after real module import",
+      "real_network": false,
+      "private_configuration_read": false,
+      "baseline_entry": "previous import-gui-first bootstrap with current GUI compatibility entry",
+      "frozen_startup_measured": false
+    },
+    "cases": [
+      {
+        "mode": "api",
+        "before": {
+          "median_ms": 73.849,
+          "min_ms": 72.016,
+          "max_ms": 78.034,
+          "samples_ms": [
+            78.034,
+            73.849,
+            72.016,
+            77.768,
+            75.798,
+            73.445,
+            73.179
+          ],
+          "loaded_module_counts": [
+            290
+          ],
+          "gui_imported": true,
+          "tk_imported": true,
+          "dragdrop_imported": true,
+          "ssl_imported": true
+        },
+        "after": {
+          "median_ms": 46.944,
+          "min_ms": 43.525,
+          "max_ms": 48.089,
+          "samples_ms": [
+            47.168,
+            46.944,
+            48.089,
+            47.919,
+            46.123,
+            43.525,
+            44.64
+          ],
+          "loaded_module_counts": [
+            226
+          ],
+          "gui_imported": false,
+          "tk_imported": false,
+          "dragdrop_imported": false,
+          "ssl_imported": false
+        },
+        "median_saved_ms": 26.905
+      },
+      {
+        "mode": "browser",
+        "before": {
+          "median_ms": 74.281,
+          "min_ms": 69.193,
+          "max_ms": 76.754,
+          "samples_ms": [
+            76.754,
+            75.827,
+            74.887,
+            73.618,
+            74.281,
+            69.193,
+            74.221
+          ],
+          "loaded_module_counts": [
+            290
+          ],
+          "gui_imported": true,
+          "tk_imported": true,
+          "dragdrop_imported": true,
+          "ssl_imported": true
+        },
+        "after": {
+          "median_ms": 43.659,
+          "min_ms": 41.346,
+          "max_ms": 45.037,
+          "samples_ms": [
+            41.346,
+            43.659,
+            45.037,
+            43.882,
+            43.984,
+            42.786,
+            41.709
+          ],
+          "loaded_module_counts": [
+            214
+          ],
+          "gui_imported": false,
+          "tk_imported": false,
+          "dragdrop_imported": false,
+          "ssl_imported": false
+        },
+        "median_saved_ms": 30.622
+      }
+    ]
+  },
+  "gui_restore": {
+    "scenario": "synthetic_encrypted_restore",
+    "synthetic_only": true,
+    "measurement_date": "2026-12-10",
+    "conditions": {
+      "platform": "macOS",
+      "repeats_per_variant": 5,
+      "model_count": 2,
+      "heartbeat_interval_ms": 2,
+      "warmup_ms": 100,
+      "window": "temporary_hidden_Tk_destroyed_after_each_run",
+      "network": "forbidden",
+      "subprocess_launch": "forbidden",
+      "work": "real_scrypt_read_prepare_and_encrypted_undo_backup_commit",
+      "input": "same_public_synthetic_payload; each variant reused one encrypted backup bound to its own temporary client directory",
+      "clocks": {
+        "latency": "perf_counter",
+        "cpu": "process_time"
+      },
+      "parallel_full_suite_during_measurements": false
+    },
+    "limitations": [
+      "This is an offline synthetic restore workload, not production profiling.",
+      "Each five-run heartbeat metric is that run's largest observed 2ms timer gap; scheduling jitter remains.",
+      "The earlier fixed-80ms staged batch did not record CPU; no CPU-only polling A/B was performed.",
+      "The final before/after CPU difference includes worker stages, UI state transitions, and responsive heartbeat overhead.",
+      "No simulated prepare delays were used as performance measurements."
+    ],
+    "groups": [
+      {
+        "variant": "original_initial_batch",
+        "poll_intervals_ms": [
+          80
+        ],
+        "runs": [
+          {
+            "click_return_ms": 73.05,
+            "max_heartbeat_gap_ms": 76.3,
+            "total_ms": 153.96,
+            "cpu_ms": null,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 71.93,
+            "max_heartbeat_gap_ms": 72.49,
+            "total_ms": 152.78,
+            "cpu_ms": null,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 71.32,
+            "max_heartbeat_gap_ms": 71.44,
+            "total_ms": 152.17,
+            "cpu_ms": null,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 72.63,
+            "max_heartbeat_gap_ms": 75.79,
+            "total_ms": 153.64,
+            "cpu_ms": null,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 71.97,
+            "max_heartbeat_gap_ms": 73.07,
+            "total_ms": 153.2,
+            "cpu_ms": null,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          }
+        ],
+        "medians": {
+          "click_return_ms": 71.97,
+          "max_heartbeat_gap_ms": 73.07,
+          "total_ms": 153.2,
+          "cpu_ms": null
+        }
+      },
+      {
+        "variant": "staged_preparation_fixed_80ms_earlier_batch",
+        "poll_intervals_ms": [
+          80
+        ],
+        "runs": [
+          {
+            "click_return_ms": 0.97,
+            "max_heartbeat_gap_ms": 2.71,
+            "total_ms": 246.29,
+            "cpu_ms": null,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 0.87,
+            "max_heartbeat_gap_ms": 19.75,
+            "total_ms": 258.74,
+            "cpu_ms": null,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 0.8,
+            "max_heartbeat_gap_ms": 2.64,
+            "total_ms": 244.74,
+            "cpu_ms": null,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 0.74,
+            "max_heartbeat_gap_ms": 3.45,
+            "total_ms": 244.09,
+            "cpu_ms": null,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 0.92,
+            "max_heartbeat_gap_ms": 2.67,
+            "total_ms": 244.83,
+            "cpu_ms": null,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          }
+        ],
+        "medians": {
+          "click_return_ms": 0.87,
+          "max_heartbeat_gap_ms": 2.71,
+          "total_ms": 244.83,
+          "cpu_ms": null
+        }
+      },
+      {
+        "variant": "original_final_comparison",
+        "poll_intervals_ms": [
+          80
+        ],
+        "runs": [
+          {
+            "click_return_ms": 70.76,
+            "max_heartbeat_gap_ms": 74.13,
+            "total_ms": 153.38,
+            "cpu_ms": 145.7,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 68.96,
+            "max_heartbeat_gap_ms": 69.57,
+            "total_ms": 149.79,
+            "cpu_ms": 143.6,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 71.87,
+            "max_heartbeat_gap_ms": 71.89,
+            "total_ms": 152.93,
+            "cpu_ms": 143.6,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 68.59,
+            "max_heartbeat_gap_ms": 68.62,
+            "total_ms": 149.47,
+            "cpu_ms": 143.74,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 72.55,
+            "max_heartbeat_gap_ms": 73.46,
+            "total_ms": 153.35,
+            "cpu_ms": 147.4,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          }
+        ],
+        "medians": {
+          "click_return_ms": 70.76,
+          "max_heartbeat_gap_ms": 71.89,
+          "total_ms": 152.93,
+          "cpu_ms": 143.74
+        }
+      },
+      {
+        "variant": "staged_preparation_adaptive_final",
+        "poll_intervals_ms": [
+          8,
+          16,
+          24,
+          32,
+          80
+        ],
+        "runs": [
+          {
+            "click_return_ms": 0.94,
+            "max_heartbeat_gap_ms": 2.67,
+            "total_ms": 174.58,
+            "cpu_ms": 154.74,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 0.86,
+            "max_heartbeat_gap_ms": 19.92,
+            "total_ms": 174.17,
+            "cpu_ms": 159.73,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 0.87,
+            "max_heartbeat_gap_ms": 2.63,
+            "total_ms": 173.94,
+            "cpu_ms": 156.6,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 0.9,
+            "max_heartbeat_gap_ms": 3.31,
+            "total_ms": 176.08,
+            "cpu_ms": 156.05,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          },
+          {
+            "click_return_ms": 0.88,
+            "max_heartbeat_gap_ms": 2.88,
+            "total_ms": 175.31,
+            "cpu_ms": 155.21,
+            "completed": true,
+            "error_count": 0,
+            "restored_correctly": true
+          }
+        ],
+        "medians": {
+          "click_return_ms": 0.88,
+          "max_heartbeat_gap_ms": 2.88,
+          "total_ms": 174.58,
+          "cpu_ms": 156.05
+        }
+      }
+    ],
+    "polling_invariants": {
+      "original_checks_ms": [
+        80,
+        160,
+        240
+      ],
+      "adaptive_checks_ms": [
+        8,
+        24,
+        48,
+        80,
+        160,
+        240
+      ],
+      "extra_checks_before_80ms": 3,
+      "long_job_interval_ms": 80,
+      "max_workers": 1,
+      "verified_by": "PreparedWorkflowTests.test_polling_adds_only_three_checks_before_the_existing_80ms_schedule"
+    },
+    "final_comparison_median_deltas": {
+      "total_ms": 21.65,
+      "cpu_ms": 12.31,
+      "note": "Total latency and CPU did not decrease versus the original; UI responsiveness improved."
+    }
+  },
+  "release_hashing": {
+    "archive_bytes": 18225967,
+    "samples": 7,
+    "modes": {
+      "whole": {
+        "median_ms": 10.887583019211888,
+        "median_rss_added_bytes": 18219008
+      },
+      "stream": {
+        "median_ms": 9.110166924074292,
+        "median_rss_added_bytes": 212992
+      }
+    },
+    "digests_match": true
+  },
+  "packages": {
+    "before": {
+      "zip_bytes": 19035748,
+      "bundle_unique_file_bytes": 47086741,
+      "check": {
+        "version": "0.2.4",
+        "archive": "CLIProxyAPI-Config-macOS-arm64-0.2.4.zip",
+        "sha256": "696fa17c647ea500ab3c48c66ac95574cd3573c695eac89d8ade809d5e4f90b0",
+        "archive_crc": "ok",
+        "private_files": "none",
+        "licenses": "ok",
+        "source_revision": null,
+        "minimum_system_version": "14.0",
+        "source_match": "ok",
+        "runtime_modules": "ok",
+        "browser_capture": "ok",
+        "runtime": {
+          "version": "0.2.4",
+          "platform": "Darwin",
+          "architecture": "arm64",
+          "frozen": true,
+          "tk": "8.6.17",
+          "drag_drop": "2.10.3",
+          "crypto": "ok",
+          "migration": "ok",
+          "credential_helper": "ok",
+          "agents": "ok",
+          "layout": "ok",
+          "browser": "system-webview"
+        }
+      }
+    },
+    "after": {
+      "zip_bytes": 19044577,
+      "bundle_unique_file_bytes": 47094757,
+      "check": {
+        "version": "0.2.4",
+        "archive": "CLIProxyAPI-Config-macOS-arm64-0.2.4.zip",
+        "sha256": "373220d6e5aa21bac0d1e53163f56a54f1f10f10762e59d54ad547f54cb91ce2",
+        "archive_crc": "ok",
+        "private_files": "none",
+        "licenses": "ok",
+        "source_revision": null,
+        "minimum_system_version": "14.0",
+        "source_match": "ok",
+        "runtime_modules": "ok",
+        "browser_capture": "ok",
+        "runtime": {
+          "version": "0.2.4",
+          "platform": "Darwin",
+          "architecture": "arm64",
+          "frozen": true,
+          "tk": "8.6.17",
+          "drag_drop": "2.10.3",
+          "crypto": "ok",
+          "migration": "ok",
+          "credential_helper": "ok",
+          "agents": "ok",
+          "layout": "ok",
+          "browser": "system-webview"
+        }
+      }
+    }
+  },
+  "limitations": [
+    "Synthetic local performance, not production error rate",
+    "Windows native runtime and Intel macOS not validated",
+    "Frozen startup timing not measured",
+    "Final restore total wall and CPU time increased despite better responsiveness",
+    "Package size did not halve; same-environment ZIP increased by 8829 bytes"
+  ],
+  "production_client_write_performed": false,
+  "gui_models": {
+    "before": {
+      "environment": {
+        "python": "3.13.9",
+        "system": "Darwin",
+        "architecture": "arm64",
+        "models": 2048
+      },
+      "startup": {
+        "gui_import_ms": 109.34612504206598,
+        "first_window_ms": 395.86699998471886
+      },
+      "projection_memory": {
+        "retained_python_bytes": 606792,
+        "peak_python_bytes": 1243249,
+        "after_clear_python_bytes": 560
+      },
+      "scenarios": {
+        "replace_source": {
+          "median_ms": 12.608124990947545,
+          "p95_ms": 12.870166101492941,
+          "samples": 11,
+          "samples_ms": [
+            12.184041901491582,
+            12.295749969780445,
+            12.308832956478,
+            12.608124990947545,
+            12.673709075897932,
+            12.818708084523678,
+            12.840749928727746,
+            12.585834017954767,
+            12.587916920892894,
+            12.870166101492941,
+            12.718916987068951
+          ]
+        },
+        "toggle_one": {
+          "median_ms": 0.9950000094249845,
+          "p95_ms": 1.1194580001756549,
+          "samples": 11,
+          "samples_ms": [
+            1.0790000669658184,
+            0.9950000094249845,
+            0.9862090228125453,
+            0.9786250302568078,
+            0.9698329959064722,
+            1.1194580001756549,
+            1.0378329316154122,
+            1.00883306004107,
+            1.0058339685201645,
+            0.9756250074133277,
+            0.9582079946994781
+          ]
+        },
+        "search_cycle": {
+          "median_ms": 0.5478749517351389,
+          "p95_ms": 1.4796670293435454,
+          "samples": 11,
+          "samples_ms": [
+            0.5478749517351389,
+            0.4677919205278158,
+            1.4371669385582209,
+            0.9724590927362442,
+            0.5130839999765158,
+            0.46795897651463747,
+            1.3727910118177533,
+            0.9809579933062196,
+            0.5169579526409507,
+            0.45729195699095726,
+            1.4796670293435454
+          ]
+        },
+        "select_all": {
+          "median_ms": 11.104749981313944,
+          "p95_ms": 12.04937498550862,
+          "samples": 11,
+          "samples_ms": [
+            11.438125045970082,
+            11.654583038762212,
+            11.104749981313944,
+            10.821833042427897,
+            10.463249986059964,
+            10.588958044536412,
+            10.662041953764856,
+            11.15645794197917,
+            11.02062501013279,
+            12.04937498550862,
+            11.495416983962059
+          ]
+        },
+        "payload": {
+          "median_ms": 17.9930409649387,
+          "p95_ms": 18.592874985188246,
+          "samples": 11,
+          "samples_ms": [
+            18.32020899746567,
+            18.090249970555305,
+            18.592874985188246,
+            18.332249950617552,
+            18.154375022277236,
+            17.9930409649387,
+            17.827000003308058,
+            17.335042008198798,
+            17.53029099199921,
+            17.819207976572216,
+            17.944166087545455
+          ]
+        },
+        "node_load": {
+          "median_ms": 17.518665990792215,
+          "p95_ms": 23.941208026371896,
+          "samples": 11,
+          "samples_ms": [
+            17.23324996419251,
+            18.175749923102558,
+            18.2015000609681,
+            18.253583926707506,
+            17.913375049829483,
+            23.941208026371896,
+            17.09812495391816,
+            17.518665990792215,
+            17.040500068105757,
+            17.14562496636063,
+            16.48458291310817
+          ]
+        }
+      }
+    },
+    "after": {
+      "environment": {
+        "python": "3.13.9",
+        "system": "Darwin",
+        "architecture": "arm64",
+        "models": 2048
+      },
+      "startup": {
+        "gui_import_ms": 72.13270792271942,
+        "first_window_ms": 412.36375004518777
+      },
+      "projection_memory": {
+        "retained_python_bytes": 606792,
+        "peak_python_bytes": 1243249,
+        "after_clear_python_bytes": 560
+      },
+      "scenarios": {
+        "replace_source": {
+          "median_ms": 12.661333079449832,
+          "p95_ms": 13.547458918765187,
+          "samples": 11,
+          "samples_ms": [
+            12.330040917731822,
+            12.185583007521927,
+            12.198374955914915,
+            12.152999988757074,
+            12.661333079449832,
+            12.691708980128169,
+            12.922166963107884,
+            13.547458918765187,
+            13.153624953702092,
+            12.66308396589011,
+            12.439167010597885
+          ]
+        },
+        "toggle_one": {
+          "median_ms": 0.9389999322593212,
+          "p95_ms": 1.14483293145895,
+          "samples": 11,
+          "samples_ms": [
+            0.9682499803602695,
+            0.9339579846709967,
+            0.9336670627817512,
+            0.925124972127378,
+            0.9389999322593212,
+            1.0215409565716982,
+            0.9260840015485883,
+            0.9246660629287362,
+            1.0120839579030871,
+            1.14483293145895,
+            0.9975830325856805
+          ]
+        },
+        "search_cycle": {
+          "median_ms": 0.5184169858694077,
+          "p95_ms": 1.4831669395789504,
+          "samples": 11,
+          "samples_ms": [
+            0.5170420045033097,
+            0.4591250326484442,
+            1.4831669395789504,
+            1.0680420091375709,
+            0.5184169858694077,
+            0.4414169816300273,
+            1.3266250025480986,
+            0.9001670405268669,
+            0.48058293759822845,
+            0.4338750150054693,
+            1.3043330982327461
+          ]
+        },
+        "select_all": {
+          "median_ms": 10.84175007417798,
+          "p95_ms": 11.589125031605363,
+          "samples": 11,
+          "samples_ms": [
+            10.572207975201309,
+            10.84175007417798,
+            10.562666924670339,
+            10.78733301255852,
+            11.589125031605363,
+            11.485707946121693,
+            11.106542078778148,
+            11.167249991558492,
+            11.001207982189953,
+            10.720583028160036,
+            10.5263750301674
+          ]
+        },
+        "payload": {
+          "median_ms": 17.99066597595811,
+          "p95_ms": 18.17499997559935,
+          "samples": 11,
+          "samples_ms": [
+            17.91850000154227,
+            17.317667021416128,
+            18.029582919552922,
+            17.924082931131124,
+            17.99066597595811,
+            17.992832930758595,
+            17.99983298406005,
+            17.94258295558393,
+            17.95208395924419,
+            18.106624949723482,
+            18.17499997559935
+          ]
+        },
+        "node_load": {
+          "median_ms": 17.196457949467003,
+          "p95_ms": 24.667334044352174,
+          "samples": 11,
+          "samples_ms": [
+            16.604250064119697,
+            16.47308305837214,
+            16.48679096251726,
+            17.043208004906774,
+            17.196457949467003,
+            24.667334044352174,
+            17.022249987348914,
+            17.312792013399303,
+            17.474542022682726,
+            18.297040951438248,
+            17.279000021517277
+          ]
+        }
+      }
+    }
+  }
+}
